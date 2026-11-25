@@ -23,10 +23,12 @@ echo Creating virtual environment with %PYTHON_CMD%
 %PYTHON_CMD% -m venv .venv
 if errorlevel 1 goto failed
 :check_deps
-".venv\Scripts\python.exe" -c "import fastapi, uvicorn, playwright, paramiko, psutil" >nul 2>&1
+".venv\Scripts\python.exe" check_deps.py >nul 2>&1
 if not errorlevel 1 goto check_browser
 echo Installing required dependencies...
 ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -r requirements.txt
+if errorlevel 1 goto failed
+".venv\Scripts\python.exe" check_deps.py
 if errorlevel 1 goto failed
 :check_browser
 if exist "%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe" goto run
