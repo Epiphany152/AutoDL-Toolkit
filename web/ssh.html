@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>AutoDL SSH · 连接管理</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%231b3b31'/%3E%3Cpath d='M7 8.5l4 3.5-4 3.5M13 15.5h4' fill='none' stroke='%23a8e3bd' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/hub/hub.css">
+  <script defer src="/hub/ssh.js"></script>
+  <script defer src="/hub/ssh-job.js"></script>
+</head>
+<body class="ssh-page">
+  <header class="topbar">
+    <div class="brand"><i class="chip" aria-hidden="true"></i><span>AutoDL <b>SSH</b></span></div>
+    <nav class="hub-nav" aria-label="切换工具">
+      <a href="/">GPU 抢卡</a>
+      <a href="/ssh" aria-current="page">SSH 连接</a>
+    </nav>
+    <div class="toolbar">
+      <span class="local" id="local"><i aria-hidden="true"></i><span id="connection" role="status">本地控制台</span></span>
+      <button type="button" id="openLog" class="dark-button">本次启动日志</button>
+    </div>
+  </header>
+
+  <main>
+    <div class="workspace-header">
+      <div class="workspace-heading">
+        <h1>SSH 连接管理</h1>
+        <p>AutoDL 远程开发环境</p>
+      </div>
+      <div class="environment-summary">
+        <span class="environment-label">本地环境</span>
+        <div class="environment-chips" id="metaInfo" aria-label="本地环境信息"></div>
+      </div>
+    </div>
+    <p class="notice" id="toolsNotice" role="alert" hidden></p>
+
+    <section class="ssh-layout" id="sshLayout">
+      <section class="card" id="savedCard" aria-labelledby="instancesTitle">
+        <div class="title">
+          <div class="section-heading">
+            <h2 id="instancesTitle"><svg class="card-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3.5" y="4.5" width="17" height="6" rx="2"/><rect x="3.5" y="13.5" width="17" height="6" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>已保存实例</h2>
+            <span class="count-badge" id="instanceCount" aria-label="实例数量">0</span>
+          </div>
+          <button type="button" id="refresh">刷新 <span class="refresh-icon" aria-hidden="true">↻</span></button>
+        </div>
+        <ul id="instances" class="instances"></ul>
+        <p id="empty" class="empty" hidden>还没有保存的实例。请先在「新实例 / 克隆实例」中填写 SSH 登录指令。</p>
+        <p id="listFeedback" class="feedback" role="status" aria-live="polite"></p>
+        <div id="orphanNotice" class="orphan-note" role="status" hidden>
+          <span id="orphanText"></span>
+          <button type="button" id="stopOrphans">停止并清理</button>
+        </div>
+      </section>
+
+      <section class="card" id="initCard" aria-labelledby="initTitle">
+        <div class="title"><h2 id="initTitle"><svg class="card-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg>新实例 / 克隆实例</h2></div>
+        <form id="initForm">
+          <fieldset class="mode-fieldset">
+            <legend>操作方式</legend>
+            <div class="mode-switch">
+              <label class="mode-option"><input id="mode" type="radio" name="mode" value="new" checked><span>新实例初始化</span></label>
+              <label class="mode-option"><input type="radio" name="mode" value="clone"><span>克隆 / 更新连接</span></label>
+            </div>
+          </fieldset>
+          <p id="modeHint" class="mode-hint"></p>
+          <label>SSH 登录指令
+            <input id="command" required maxlength="500" autocomplete="off" spellcheck="false" placeholder="ssh -p 38960 root@region-42.seetacloud.com">
+          </label>
+          <label>显示名称
+            <input id="instanceName" maxlength="100" autocomplete="off" placeholder="选填，默认 AutoDL-主机名">
+          </label>
+          <div class="actions single"><button class="primary" id="startInit">开始 →</button></div>
+          <small>需要部署公钥时，右侧会提示输入实例 SSH 密码。密码只用于这一次连接，不会保存，也不会写入日志。</small>
+          <p id="initFeedback" class="feedback" role="status" aria-live="polite"></p>
+        </form>
+      </section>
+
+      <section class="card job-card" id="jobCard" data-state="idle" aria-labelledby="jobTitle">
+        <div class="title">
+          <h2 id="jobTitle"><svg class="card-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 7.5l5 4.5-5 4.5M12.5 17H20"/></svg><span id="jobTitleText">执行过程</span></h2>
+          <span id="jobState" class="pill">空闲</span>
+          <div class="log-tools" aria-label="日志工具">
+            <button type="button" id="clearLog" title="清空当前显示的日志">清空</button>
+            <button type="button" id="copyLog" title="复制当前显示的日志">复制</button>
+            <label class="log-toggle"><input type="checkbox" id="autoScroll" checked> 自动滚动</label>
+            <button type="button" id="toggleLog" aria-expanded="true" aria-controls="log">折叠</button>
+            <span id="logToolsFeedback" class="log-tool-feedback" role="status" aria-live="polite"></span>
+          </div>
+        </div>
+        <div id="jobBody" class="job-body">
+          <div id="prompt" class="prompt" hidden>
+            <p id="promptText"></p>
+            <div id="confirmButtons" class="prompt-actions" hidden>
+              <button type="button" class="primary" id="yes">是，继续</button>
+              <button type="button" id="no">否</button>
+            </div>
+            <form id="passwordForm" hidden>
+              <input type="password" id="password" autocomplete="off" aria-label="实例 SSH 密码" placeholder="实例 SSH 密码">
+              <div class="prompt-actions">
+                <button class="primary" id="sendPassword">提交密码</button>
+                <button type="button" id="cancelPassword">取消</button>
+              </div>
+            </form>
+          </div>
+          <div id="codexProgress" class="codex-progress" hidden>
+            <div class="codex-progress-head">
+              <span id="codexProgressLabel">正在下载 Codex CLI</span>
+              <span id="codexProgressPct" class="codex-progress-pct">0%</span>
+            </div>
+            <div class="codex-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-label="Codex CLI 下载进度">
+              <div id="codexProgressBar" class="codex-progress-bar"></div>
+            </div>
+            <div class="codex-progress-meta">
+              <span id="codexProgressBytes">0 MB / 0 MB</span>
+              <span id="codexProgressSpeed"></span>
+            </div>
+          </div>
+          <ol id="log" class="log" aria-label="任务执行日志"></ol>
+          <div id="result" class="result-box" hidden>
+            <h3>Codex 桌面端连接信息</h3>
+            <div id="resultInfo"></div>
+            <small>如果 Codex 桌面端没有自动读取 SSH config，请在连接设置中填写以上主机名、端口和身份文件。实例地址或端口变化后，Codex 桌面端里保存的连接需要手动更新。</small>
+          </div>
+          <p id="jobFeedback" class="feedback error" role="status" aria-live="polite"></p>
+          <div class="controls"><button type="button" id="cancelJob" hidden>取消任务</button></div>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <dialog id="deleteDialog" aria-labelledby="deleteTitle">
+    <form method="dialog" id="deleteForm">
+      <h2 id="deleteTitle">删除实例记录</h2>
+      <p id="deleteTarget" class="mono"></p>
+      <label class="radio"><input type="radio" name="deleteMode" value="1" checked><span>仅删除管理器记录（保留隧道和 SSH 配置）</span></label>
+      <label class="radio"><input type="radio" name="deleteMode" value="2"><span>删除记录并停止该实例的后台 SSH 隧道（保留 SSH 配置）</span></label>
+      <label class="radio"><input type="radio" name="deleteMode" value="3"><span>删除记录、停止隧道，并移除指向该实例的 autodl-current SSH 配置</span></label>
+      <small>三种方式都不会删除共用的本地密钥、服务器上的 authorized_keys、Codex 账号和项目文件，也不会改动 Codex 桌面端保存的连接。</small>
+      <div class="dialog-actions"><button value="cancel" formnovalidate>取消</button><button value="confirm" class="danger">确认删除</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="logDialog" class="log-dialog" aria-labelledby="logTitle">
+    <div class="title">
+      <h2 id="logTitle">本次启动的操作日志</h2>
+      <button type="button" id="closeLog">关闭</button>
+    </div>
+    <small id="logPath" class="mono"></small>
+    <pre id="logContent"></pre>
+  </dialog>
+</body>
+</html>

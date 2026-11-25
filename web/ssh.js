@@ -1,0 +1,282 @@
+"use strict";
+// SSH 连接管理：实例列表、初始化表单、删除与日志对话框。任务进度与网页交互见 ssh-job.js。
+const SSH = window.SSH = {meta: null, instances: [], orphans: [], busy: false, loadingList: false};
+SSH.$ = id => document.getElementById(id);
+const $ = SSH.$;
+
+function setOnline(online) {
+  if (online) $("local").removeAttribute("data-mode"); else $("local").dataset.mode = "offline";
+  $("connection").textContent = online ? "本地控制台" : "本地服务未连接";
+}
+
+SSH.api = async function api(path, body) {
+  const init = body === undefined ? {cache: "no-store"} : {
+    method: "POST", cache: "no-store", body: JSON.stringify(body),
+    headers: {"content-type": "application/json", "x-grab-panel": "1"}
+  };
+  let response;
+  try { response = await fetch(path, init); }
+  catch (_) { setOnline(false); throw new Error("无法连接本地服务，请确认启动窗口仍在运行。"); }
+  setOnline(true);
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : `请求失败（HTTP ${response.status}）`);
+  return data;
+};
+
+SSH.feedback = (id, text, error = false) => {
+  const node = $(id);
+  node.textContent = text || "";
+  node.classList.toggle("error", Boolean(error));
+};
+SSH.messagesText = messages => (messages || []).map(message => message.text).join("\n");
+
+SSH.infoRows = rows => {
+  const list = document.createElement("dl");
+  list.className = "details";
+  for (const [label, value] of rows) {
+    const term = document.createElement("dt"), detail = document.createElement("dd");
+    term.textContent = label;
+    detail.textContent = value;
+    detail.className = "mono";
+    list.append(term, detail);
+  }
+  return list;
+};
+
+SSH.setBusy = busy => {
+  SSH.busy = busy;
+  $("startInit").disabled = busy;
+  $("stopOrphans").disabled = busy;
+  document.querySelectorAll("#instances button:is([data-act=connect], [data-act=stop], [data-act=delete])")
+    .forEach(button => { button.disabled = busy; });
+};
+
+function element(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function actionButton(text, act, className) {
+  const button = element("button", className, text);
+  button.type = "button";
+  button.dataset.act = act;
+  return button;
+}
+
+const expanded = new Set();
+const instanceKey = item => `${item.name}\n${item.host}:${item.port}`;
+let lastListSignature = "";
+
+function renderInstances() {
+  const list = $("instances"), alias = SSH.meta ? SSH.meta.alias : "autodl-current";
+  const scrollTop = list.scrollTop;
+  const active = document.activeElement;
+  const focusKey = active && list.contains(active) && active.dataset.act
+    ? `${active.dataset.act}:${active.closest("li")?.dataset.index ?? ""}`
+    : "";
+  const fragment = document.createDocumentFragment();
+  list.hidden = SSH.instances.length === 0;
+  $("empty").hidden = SSH.instances.length > 0;
+  $("instanceCount").textContent = String(SSH.instances.length);
+  $("instanceCount").setAttribute("aria-label", `实例数量 ${SSH.instances.length}`);
+  for (const [index, item] of SSH.instances.entries()) {
+    const row = element("li", "instance");
+    row.dataset.index = index;
+    const head = element("div", "instance-head");
+    head.append(element("strong", "", item.name || item.host), element("span", "mono", `${item.user}@${item.host}:${item.port}`));
+    const tags = element("div", "tags"), tunnel = item.tunnel || {};
+    if (tunnel.running === null || tunnel.running === undefined) tags.append(element("span", "tag unknown", "隧道进程状态未知"));
+    else {
+      const status = tunnel.running
+        ? element("span", "tag on", `SSH 隧道进程运行中 · PID ${tunnel.pid}`)
+        : element("span", "tag off", "SSH 隧道进程未运行");
+      status.title = "此状态仅表示本地 SSH 进程是否存在；远程代理可用性以连接任务中的 ChatGPT HTTP 健康检查为准。";
+      tags.append(status);
+    }
+    if (item.alias) tags.append(element("span", "tag alias", `${alias} 指向此实例`));
+    const actions = element("div", "instance-actions");
+    actions.append(actionButton("连接", "connect", "primary"), actionButton("连接信息", "info"),
+      actionButton("停止隧道", "stop"), actionButton("删除…", "delete", "quiet-danger"));
+    const info = SSH.infoRows([["主机名", `${item.user}@${item.host}`], ["SSH 端口", String(item.port)],
+      ["代理端口", `127.0.0.1:${item.proxy_port}`], ["身份文件", SSH.meta ? SSH.meta.key_path : "—"],
+      ["远程目录", item.work_dir],
+      ["SSH 别名", item.alias ? `${alias}（当前指向此实例）` : `${alias} 未指向此实例`]]);
+    info.classList.add("instance-info");
+    info.hidden = !expanded.has(instanceKey(item));  // 定时刷新后保留已展开的连接信息
+    if (!info.hidden) actions.querySelector("[data-act=info]").textContent = "收起信息";
+    row.append(head, tags, actions, info);
+    fragment.append(row);
+  }
+  list.replaceChildren(fragment);
+  list.scrollTop = scrollTop;
+  if (focusKey) {
+    const [act, index] = focusKey.split(":");
+    const target = index !== "" ? list.querySelector(`li[data-index="${index}"] [data-act="${act}"]`) : null;
+    target?.focus({preventScroll: true});
+  }
+  renderOrphans();
+  SSH.setBusy(SSH.busy);
+}
+
+function renderOrphans() {
+  const notice = $("orphanNotice");
+  const orphans = SSH.busy ? [] : (SSH.orphans || []);
+  const running = orphans.filter(item => item.running).length;
+  notice.hidden = orphans.length === 0;
+  if (!orphans.length) {
+    $("orphanText").textContent = "";
+    return;
+  }
+  const pids = orphans.filter(item => item.pid).map(item => `PID ${item.pid}`).join("、");
+  $("orphanText").textContent = running
+    ? `发现 ${running} 个仍在运行、但没有实例记录的隧道${pids ? `（${pids}）` : ""}，另有 ${orphans.length - running} 个过期记录。`
+    : `发现 ${orphans.length} 个过期的隧道记录。`;
+}
+
+SSH.loadInstances = async (manual = false) => {
+  if (SSH.loadingList) return;
+  SSH.loadingList = true;
+  if (manual) $("refresh").classList.add("is-loading");
+  try {
+    const data = await SSH.api("/api/ssh/instances");
+    SSH.instances = data.instances || [];
+    SSH.orphans = data.orphans || [];
+    SSH.setBusy(Boolean(data.busy));
+    // 10 秒轮询在数据没有变化时不要重建列表，避免闪烁、丢失滚动位置和焦点。
+    const signature = JSON.stringify([SSH.instances, SSH.orphans, Boolean(data.busy), SSH.meta ? SSH.meta.alias : ""]);
+    if (signature !== lastListSignature) {
+      lastListSignature = signature;
+      renderInstances();
+    }
+  } catch (error) { SSH.feedback("listFeedback", error.message, true); }
+  finally {
+    SSH.loadingList = false;
+    $("refresh").classList.remove("is-loading");
+  }
+};
+
+async function loadMeta() {
+  try {
+    const meta = SSH.meta = await SSH.api("/api/ssh/meta");
+    const chips = [
+      ["密钥", meta.key_path],
+      ["Clash 默认", `127.0.0.1:${meta.proxy_port}`],
+      ["配置目录", meta.app_root],
+      ["日志目录", meta.log_dir || "logs"]
+    ].map(([label, value]) => {
+      const chip = element("span", "environment-chip");
+      const name = element("span", "environment-chip-label", label);
+      const detail = element("code", "", value);
+      detail.title = value;
+      chip.append(name, detail);
+      return chip;
+    });
+    $("metaInfo").replaceChildren(...chips);
+    $("toolsNotice").hidden = meta.tools_ready;
+    $("toolsNotice").textContent = meta.tools_ready ? "" :
+      `未找到 ${meta.missing_tools.join("、")}。请在 Windows 设置 → 系统 → 可选功能中安装 OpenSSH Client，并确认 curl.exe 可用。`;
+  } catch (error) { SSH.feedback("listFeedback", error.message, true); }
+}
+
+$("instances").addEventListener("click", async event => {
+  const button = event.target.closest("button[data-act]");
+  if (!button) return;
+  const row = button.closest("li"), item = SSH.instances[Number(row.dataset.index)];
+  if (!item) return;
+  const target = {host: item.host, port: item.port, name: item.name}, act = button.dataset.act;
+  if (act === "info") {
+    const info = row.querySelector(".instance-info");
+    const open = info.hidden;
+    info.hidden = !open;
+    info.classList.toggle("reveal", open);
+    if (open) expanded.add(instanceKey(item)); else expanded.delete(instanceKey(item));
+    button.textContent = open ? "收起信息" : "连接信息";
+    return;
+  }
+  if (act === "delete") { openDelete(item); return; }
+  SSH.feedback("listFeedback", "");
+  button.disabled = true;
+  try {
+    if (act === "connect") SSH.showJob((await SSH.api("/api/ssh/jobs/connect", target)).job);
+    if (act === "stop") {
+      SSH.feedback("listFeedback", SSH.messagesText((await SSH.api("/api/ssh/tunnel/stop", target)).messages));
+      await SSH.loadInstances();
+    }
+  } catch (error) { SSH.feedback("listFeedback", error.message, true); }
+  finally { button.disabled = SSH.busy; }
+});
+
+const HINTS = {
+  new: "首次连接需输入实例 SSH 密码部署公钥，随后建立隧道、配置代理并检查 Codex。",
+  clone: "用于克隆实例或地址、端口变更。保留系统盘时会复用已有公钥、Codex 和登录状态，缺项再补齐。"
+};
+const selectedMode = () => document.querySelector('input[name="mode"]:checked').value;
+const updateHint = () => { $("modeHint").textContent = HINTS[selectedMode()]; };
+$("initForm").addEventListener("change", event => {
+  if (event.target.matches('input[name="mode"]')) updateHint();
+});
+updateHint();
+
+$("initForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  SSH.feedback("initFeedback", "");
+  $("startInit").disabled = true;
+  try {
+    const body = {mode: selectedMode(), command: $("command").value.trim(), name: $("instanceName").value.trim()};
+    SSH.showJob((await SSH.api("/api/ssh/jobs/init", body)).job);
+  } catch (error) { SSH.feedback("initFeedback", error.message, true); }
+  finally { $("startInit").disabled = SSH.busy; }
+});
+
+let deleting = null;
+function openDelete(item) {
+  if (!item) return;
+  deleting = item;
+  $("deleteTarget").textContent = `${item.name}　${item.user}@${item.host}:${item.port}`;
+  $("deleteForm").reset();
+  $("deleteDialog").returnValue = "";
+  $("deleteDialog").showModal();
+}
+
+$("deleteDialog").addEventListener("close", async () => {
+  const item = deleting;
+  deleting = null;
+  if ($("deleteDialog").returnValue !== "confirm" || !item) return;
+  const mode = Number(new FormData($("deleteForm")).get("deleteMode"));
+  try {
+    const data = await SSH.api("/api/ssh/instances/delete", {host: item.host, port: item.port, name: item.name, mode});
+    SSH.feedback("listFeedback", SSH.messagesText(data.messages));
+  } catch (error) { SSH.feedback("listFeedback", error.message, true); }
+  await SSH.loadInstances();
+});
+
+$("openLog").addEventListener("click", async () => {
+  try {
+    const data = await SSH.api("/api/ssh/log");
+    $("logPath").textContent = data.path;
+    $("logContent").textContent = data.content || "本次启动的日志还没有内容。";
+    $("logDialog").showModal();
+    $("logContent").scrollTop = $("logContent").scrollHeight;
+  } catch (error) { SSH.feedback("listFeedback", error.message, true); }
+});
+$("closeLog").addEventListener("click", () => $("logDialog").close());
+$("refresh").addEventListener("click", () => SSH.loadInstances(true));
+$("stopOrphans").addEventListener("click", async () => {
+  const button = $("stopOrphans");
+  button.disabled = true;
+  SSH.feedback("listFeedback", "");
+  try {
+    const data = await SSH.api("/api/ssh/orphans/stop", {});
+    SSH.feedback("listFeedback", SSH.messagesText(data.messages));
+  } catch (error) { SSH.feedback("listFeedback", error.message, true); }
+  finally {
+    await SSH.loadInstances();
+    button.disabled = SSH.busy;
+  }
+});
+
+loadMeta().then(() => SSH.loadInstances());
+// 隧道可能在页面外断开，空闲时定期刷新状态。
+setInterval(() => { if (!document.hidden && !SSH.busy) SSH.loadInstances(); }, 10000);
