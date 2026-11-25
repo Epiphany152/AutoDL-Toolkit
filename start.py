@@ -4,6 +4,7 @@
 """
 import asyncio
 import json
+import os
 import socket
 import time
 import webbrowser
@@ -12,8 +13,10 @@ from urllib.request import ProxyHandler, build_opener
 
 import uvicorn
 
-HOST, PORT = "127.0.0.1", 8765
+HOST = "127.0.0.1"
+PORT = int(os.environ.get("AUTODL_TOOLKIT_PORT") or 8765)
 URL = f"http://{HOST}:{PORT}"
+OPEN_BROWSER = os.environ.get("AUTODL_TOOLKIT_NO_BROWSER", "").strip() not in ("1", "true", "yes")
 
 
 def probe(path, timeout=1.5):
@@ -42,9 +45,10 @@ def running_service(retries=2):
 def handle_existing(kind):
     if kind == "toolkit":
         print("AutoDL Toolkit 已在运行，正在打开工作台。")
-        webbrowser.open(URL)
+        if OPEN_BROWSER:
+            webbrowser.open(URL)
         return
-    raise RuntimeError("原版 AutoDL Grab 正在使用端口 8765。请先关闭它的启动窗口，再启动 AutoDL Toolkit。")
+    raise RuntimeError(f"原版 AutoDL Grab 正在使用端口 {PORT}。请先关闭它的启动窗口，再启动 AutoDL Toolkit。")
 
 
 async def serve(server, listener):
@@ -75,7 +79,7 @@ async def main():
                     handle_existing(existing)
                     return
                 await asyncio.sleep(0.2)
-            raise RuntimeError("端口 8765 已被占用或无法使用，请检查已有的启动窗口。") from None
+            raise RuntimeError(f"端口 {PORT} 已被占用或无法使用，请检查已有的启动窗口。") from None
         server = uvicorn.Server(uvicorn.Config(hub.app, host=HOST, port=PORT, workers=1))
         running = asyncio.create_task(serve(server, listener))
         while not server.started and not running.done():
@@ -83,7 +87,8 @@ async def main():
         if server.started:
             print(f"AutoDL Toolkit 已启动：{URL}  （SSH 连接页面：{URL}/ssh）")
             print("保持本窗口运行；关闭窗口会停止抢卡服务，但不会关闭已建立的 SSH 隧道。")
-            webbrowser.open(URL)
+            if OPEN_BROWSER:
+                webbrowser.open(URL)
         await running
 
 
