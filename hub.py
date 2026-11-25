@@ -6,16 +6,13 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.routing import Route
 
+import app_paths
+
 HERE = Path(__file__).resolve().parent
 FRONTEND = HERE / "frontend"
 SHARED = FRONTEND / "shared"
 COMPAT = FRONTEND / "compat"
-_LOCAL = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-_data_override = os.environ.get("AUTODLGRAB_DATA", "").strip()
-_data_path = Path(_data_override).expanduser() if _data_override else _LOCAL / "AutoDLToolkit" / "grab"
-if not _data_path.is_absolute():
-    _data_path = HERE / _data_path
-os.environ["AUTODLGRAB_DATA"] = str(_data_path.resolve())
+os.environ["AUTODLGRAB_DATA"] = str(app_paths.GRAB_DATA_DIR)
 
 from grab import app as grab  # noqa: E402
 

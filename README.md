@@ -13,6 +13,7 @@
 AutoDL-Toolkit\
 ├─ Start-AutoDL-Toolkit.bat   唯一启动入口（Windows）
 ├─ start.py                   端口探测、独占监听、启动服务并打开浏览器
+├─ app_paths.py               统一数据目录解析（默认位于项目同级 AutoDLToolkit-Data）
 ├─ hub.py                     后端组装：一个 FastAPI 实例，挂载 Grab、SSH 与前端资源
 ├─ check_deps.py              按 requirements.txt 校验依赖及版本
 ├─ requirements.txt           唯一依赖清单
@@ -38,7 +39,7 @@ AutoDL-Toolkit\
 │  └─ compat\                 旧 URL 的轻量兼容样式
 ├─ tests\                     自动化测试
 ├─ remote_init.sh             远程初始化脚本
-├─ logs\                      会话日志（内容不纳入 Git）
+├─ logs\                      预留的日志占位（实际日志写入数据根目录）
 ├─ LICENSE-AutoDLGrab         抢卡模块的上游 MIT 许可证
 └─ CHANGELOG.md               更新记录
 ```
@@ -92,23 +93,47 @@ AutoDL-Toolkit\
 
 ## 数据存储
 
-用户数据与程序代码分离，均不在 Git 仓库内。
+用户数据统一放在项目目录之外的数据根目录中，默认位置：
+
+```text
+E:\AutoDL-SSH-Tools\AutoDLToolkit-Data\
+├─ grab\
+│  ├─ browser\          专用浏览器配置与 AutoDL 登录态
+│  ├─ tasks.db          当前任务状态（SQLite）
+│  └─ worker.lock.db    运行期排他锁（服务启动时自动创建）
+├─ manager\
+│  ├─ config\
+│  │  └─ instances.json SSH 实例记录
+│  └─ tunnels\          隧道 PID 记录
+└─ logs\                会话与隧道日志
+```
 
 | 内容 | 位置 |
 | --- | --- |
-| 抢卡任务数据库、浏览器登录态、单实例锁 | `%LOCALAPPDATA%\AutoDLToolkit\grab\` |
-| SSH 实例记录 | `%LOCALAPPDATA%\AutoDLManager\config\instances.json` |
-| SSH 隧道 PID 记录 | `%LOCALAPPDATA%\AutoDLManager\tunnels\` |
-| SSH 密钥、`config`、`known_hosts` | `%USERPROFILE%\.ssh\` |
-| 本工具会话日志 | 项目内 `logs\`，可用 `AUTODL_TOOLKIT_LOG_DIR` 覆盖 |
+| 抢卡任务数据库、浏览器登录态、单实例锁 | `<数据根目录>\grab\` |
+| SSH 实例记录 | `<数据根目录>\manager\config\instances.json` |
+| SSH 隧道 PID 记录 | `<数据根目录>\manager\tunnels\` |
+| 会话与隧道日志 | `<数据根目录>\logs\` |
+| SSH 密钥、`config`、`known_hosts` | `%USERPROFILE%\.ssh\`（**不在数据目录内**） |
 
-抢卡数据目录可用环境变量 `AUTODLGRAB_DATA` 覆盖。目录内包含：
+数据根目录默认取项目目录同级的 `AutoDLToolkit-Data`，因此项目放在
+`E:\AutoDL-SSH-Tools\AutoDL-Toolkit` 时即为
+`E:\AutoDL-SSH-Tools\AutoDLToolkit-Data`。移动项目目录后，数据根目录也随之落在新位置的同级目录。
 
-- `browser\`：专用浏览器的持久化配置与登录态。
-- `tasks.db`：当前任务的单行状态（SQLite）。
-- `worker.lock.db`：运行期排他锁，服务正常退出后释放。
+可用环境变量覆盖（优先于默认值，单独覆盖优先于统一根目录）：
 
-这些文件属于用户数据：删除 `browser\` 会导致 AutoDL 需要重新登录，删除 `tasks.db` 会丢失未结束任务的本地状态。升级或排障前请先备份整个目录。
+| 环境变量 | 作用 |
+| --- | --- |
+| `AUTODL_TOOLKIT_DATA_DIR` | 统一数据根目录 |
+| `AUTODLGRAB_DATA` | 仅抢卡数据目录 |
+| `AUTODL_MANAGER_DATA_DIR` | 仅 SSH 管理器数据目录 |
+| `AUTODL_TOOLKIT_LOG_DIR` | 仅日志目录 |
+
+相对路径按项目目录解析，因此结果不依赖当前工作目录。
+
+数据根目录内的 `browser\`、`tasks.db`、`instances.json` 和 PID 记录均属于用户数据：删除 `browser\` 会导致 AutoDL 需要重新登录，删除 `tasks.db` 会丢失未结束任务的本地状态，删除 `instances.json` 会丢失已保存实例。升级或排障前请先备份整个数据根目录。
+
+SSH 私钥、`known_hosts` 与用户 SSH `config` 仍保留在 `%USERPROFILE%\.ssh\`，不属于本次数据目录范围，也不会被程序迁移或删除。
 
 ## 浏览器扩展
 
@@ -185,7 +210,7 @@ Transition was aborted because of invalid state. ViewTransition opt-in disabled
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-当前基线：117 项测试，112 通过，0 失败，5 项依赖 POSIX bash 的远程脚本测试在 Windows 下跳过。
+当前基线：128 项测试，123 通过，0 失败，5 项依赖 POSIX bash 的远程脚本测试在 Windows 下跳过。
 
 测试覆盖：
 

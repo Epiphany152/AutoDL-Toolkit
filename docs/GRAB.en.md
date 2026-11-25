@@ -47,7 +47,7 @@ Both create and clone modes are supported. Clone mode requires a cloneable power
 
 ## Data
 
-- Default directory: `%LOCALAPPDATA%\AutoDLToolkit\grab\`, overridable with `AUTODLGRAB_DATA`.
+- Default directory: `<data root>\grab\` (by default `E:\AutoDL-SSH-Tools\AutoDLToolkit-Data\grab\`), overridable with `AUTODLGRAB_DATA` or `AUTODL_TOOLKIT_DATA_DIR`.
 - `browser\` holds the dedicated browser profile and login state.
 - `tasks.db` stores the current task state; `worker.lock.db` is an exclusive runtime lock.
 - The lock prevents two processes from recovering or submitting the same task.

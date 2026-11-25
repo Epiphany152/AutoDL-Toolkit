@@ -1,4 +1,3 @@
-import os
 import sqlite3
 import subprocess
 import sys
@@ -16,13 +15,10 @@ from .schedule import Schedule
 from .market import Market, Pause
 from .bridge import ORIGIN as EXTENSION_ORIGIN, router as bridge_router
 
+import app_paths
+
 ROOT = Path(__file__).resolve().parent
-_LOCAL = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-_data_override = os.environ.get("AUTODLGRAB_DATA", "").strip()
-DATA = Path(_data_override).expanduser() if _data_override else _LOCAL / "AutoDLToolkit" / "grab"
-if not DATA.is_absolute():
-    DATA = ROOT / DATA
-DATA = DATA.resolve()
+DATA = app_paths.GRAB_DATA_DIR
 
 
 def play_success_sound():
