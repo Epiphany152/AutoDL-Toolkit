@@ -1,0 +1,50 @@
+/* Native cross-document transitions; normal navigation remains the fallback. */
+@view-transition { navigation: auto; }
+
+main { view-transition-name: page-content; }
+.topbar { view-transition-name: page-header; }
+.hub-nav-indicator { view-transition-name: nav-active; }
+
+::view-transition { background: var(--surface-page); }
+::view-transition-group(page-content),
+::view-transition-group(nav-active),
+::view-transition-group(page-header) {
+  animation-duration: var(--duration-page);
+  animation-timing-function: var(--ease-page);
+}
+::view-transition-old(root),
+::view-transition-new(root),
+::view-transition-old(page-header),
+::view-transition-new(page-header) {
+  animation-duration: 180ms;
+  animation-timing-function: ease-out;
+}
+::view-transition-old(page-content) { animation: page-grab-out var(--duration-page) var(--ease-page) both; }
+::view-transition-new(page-content) { animation: page-grab-in var(--duration-page) var(--ease-page) both; }
+::view-transition-old(nav-active),
+::view-transition-new(nav-active) { animation: none; mix-blend-mode: normal; }
+
+:active-view-transition-type(to-ssh)::view-transition-old(page-content) { animation-name: page-ssh-out; }
+:active-view-transition-type(to-ssh)::view-transition-new(page-content) { animation-name: page-ssh-in; }
+:active-view-transition-type(to-grab)::view-transition-old(page-content) { animation-name: page-ssh-in-reverse; }
+:active-view-transition-type(to-grab)::view-transition-new(page-content) { animation-name: page-ssh-out-reverse; }
+
+@keyframes page-grab-out { to { opacity: 0; } }
+@keyframes page-grab-in { from { opacity: 0; } }
+@keyframes page-ssh-out { to { opacity: 0; transform: translateX(-24px); } }
+@keyframes page-ssh-in { from { opacity: 0; transform: translateX(24px); } }
+@keyframes page-ssh-in-reverse { from { opacity: 0; transform: translateX(-24px); } }
+@keyframes page-ssh-out-reverse { to { opacity: 0; transform: translateX(24px); } }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+  }
+  main, .topbar, .hub-nav-indicator { view-transition-name: none; }
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) { animation: none !important; }
+}

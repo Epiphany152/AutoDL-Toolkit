@@ -1,0 +1,88 @@
+/* Shared controls and containers. Business-specific composition stays in page CSS. */
+button, input, select { border: 1px solid var(--field-border); border-radius: var(--radius-control); }
+button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 7px 12px;
+  color: var(--brand);
+  background: var(--surface-card);
+  font-weight: 600;
+  line-height: 1.4;
+  transition: background-color var(--duration-fast) var(--ease-standard),
+              border-color var(--duration-fast) var(--ease-standard),
+              color var(--duration-fast) var(--ease-standard),
+              transform 80ms var(--ease-standard);
+}
+button:hover:enabled { background: var(--brand-soft); border-color: #85ab9b; }
+button:active:enabled { transform: translateY(1px); }
+button:disabled { opacity: .55; }
+button.is-loading { cursor: progress; }
+:where(button, input, select, a):focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+:where(input, select) { min-width: 0; color: var(--text-primary); }
+input:not([type="checkbox"]):not([type="radio"]), select {
+  display: block;
+  width: 100%;
+  min-height: 41px;
+  padding: 8px 10px;
+  background: var(--surface-input);
+  font-weight: 450;
+  line-height: 1.4;
+  transition: border-color var(--duration-fast) var(--ease-standard),
+              box-shadow var(--duration-fast) var(--ease-standard),
+              background-color var(--duration-fast) var(--ease-standard);
+}
+input:not([type="checkbox"]):not([type="radio"]):hover:enabled, select:hover:enabled { border-color: var(--border-strong); }
+input:not([type="checkbox"]):not([type="radio"]):focus, select:focus { border-color: var(--brand); }
+input::placeholder { color: #657770; }
+input:disabled, select:disabled { color: #576861; background-color: #f2f5f3; }
+input[type="checkbox"], input[type="radio"] { accent-color: var(--brand); flex: none; }
+input[type="checkbox"] { margin: 0; }
+label { display: block; margin-bottom: 14px; font-size: 14px; font-weight: 600; }
+label > :is(select, input:not([type="checkbox"]):not([type="radio"])) { margin-top: 6px; }
+.card {
+  min-width: 0;
+  padding: clamp(16px, 1.5vw, 25px);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--surface-card);
+  box-shadow: var(--shadow-card);
+  transition: border-color var(--duration-normal) var(--ease-standard),
+              box-shadow var(--duration-normal) var(--ease-standard);
+}
+@media (hover: hover) {
+  .card:hover { border-color: var(--border-strong); box-shadow: var(--shadow-card-hover); }
+}
+.title { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 38px; padding-bottom: 14px; margin-bottom: 16px; border-bottom: 1px solid var(--border); }
+.title button { font-size: 13px; padding: 5px 9px; }
+.actions { display: grid; grid-template-columns: 1fr 1.18fr; gap: 10px; margin-top: 5px; padding-top: 16px; border-top: 1px solid var(--border); }
+.actions button { min-height: 41px; padding: 8px; }
+.primary { background: var(--brand); color: #fff; border-color: var(--brand); }
+.primary:hover:enabled { background: var(--brand-hover); border-color: var(--brand-hover); }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.controls:not(:has(button:not([hidden]))) { display: none; }
+.controls button { font-size: 13px; }
+.details { display: grid; grid-template-columns: minmax(80px, .85fr) minmax(0, 1.5fr); gap: 7px 12px; font-size: 14px; font-variant-numeric: tabular-nums; }
+.details + .details { margin-top: 7px; }
+.details dd:empty { display: none; }
+dialog {
+  max-width: calc(100vw - 32px);
+  color: var(--text-primary);
+  border-color: var(--border);
+  border-radius: var(--radius-card);
+  background: var(--surface-card);
+  box-shadow: var(--shadow-floating);
+}
+dialog::backdrop { background: rgb(12 30 25 / 38%); }
+.feedback, .notice { overflow-wrap: anywhere; }
+.feedback:empty { display: none; }
+
+@media (min-width: 1100px) and (max-height: 850px) {
+  .card { padding: 15px 17px; }
+  .title { padding-bottom: 9px; margin-bottom: 12px; }
+  label { margin-bottom: 10px; }
+  input:not([type="checkbox"]):not([type="radio"]), select { min-height: 36px; padding-block: 6px; }
+}
+@media (max-width: 1099px) {
+  .details { grid-template-columns: minmax(90px, 150px) minmax(0, 1fr); }
+}
