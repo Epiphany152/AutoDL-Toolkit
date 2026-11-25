@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0"
 title AutoDL Toolkit
-if exist ".venv\Scripts\python.exe" goto install
+if exist ".venv\Scripts\python.exe" goto check_deps
 set "PYTHON_CMD="
 call :try_python python
 if defined PYTHON_CMD goto create_venv
@@ -22,11 +22,17 @@ goto failed
 echo Creating virtual environment with %PYTHON_CMD%
 %PYTHON_CMD% -m venv .venv
 if errorlevel 1 goto failed
-:install
+:check_deps
+".venv\Scripts\python.exe" -c "import fastapi, uvicorn, playwright, paramiko, psutil" >nul 2>&1
+if not errorlevel 1 goto check_browser
+echo Installing required dependencies...
 ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -r requirements.txt
 if errorlevel 1 goto failed
+:check_browser
 if exist "%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe" goto run
 if exist "%ProgramFiles%\Microsoft\Edge\Application\msedge.exe" goto run
+".venv\Scripts\python.exe" -c "from pathlib import Path; import os,sys; sys.exit(0 if any(Path(os.environ.get('LOCALAPPDATA','')).glob('ms-playwright/chromium-*')) else 1)" >nul 2>&1
+if not errorlevel 1 goto run
 ".venv\Scripts\python.exe" -m playwright install chromium
 if errorlevel 1 goto failed
 :run
