@@ -18,7 +18,7 @@
 - 缺少 `schedule` 的旧任务按立即模式处理。
 - 修改重试间隔只合并 `interval` 字段，保留完整调度配置。
 
-数据仍保存在 `%LOCALAPPDATA%\AutoDLToolkit\grab\tasks.db` 的单行 JSON 中，没有为调度改动数据库结构。
+数据仍保存在数据根目录下 `grab\tasks.db` 的单行 JSON 中，没有为调度改动数据库结构。
 
 ## 三种模式
 
@@ -75,7 +75,7 @@
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-当前基线为 117 项测试，112 通过、0 失败，5 项依赖 POSIX bash 的远程脚本测试在 Windows 下跳过。调度相关覆盖包括：
+当前基线为 128 项测试，123 通过、0 失败，5 项依赖 POSIX bash 的远程脚本测试在 Windows 下跳过。调度相关覆盖包括：
 
 - 立即模式的原有行为。
 - 开始、结束边界与跨午夜窗口。

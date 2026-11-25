@@ -9,20 +9,18 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
+import app_paths
+
 PROXY_PORT = 7897
 WORK_DIR = "/root/autodl-tmp/graduation-design"
 ALIAS = "autodl-current"
 
-_LOCAL = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
 _HOME = Path(os.environ.get("USERPROFILE") or Path.home())
 
-APP_ROOT = _LOCAL / "AutoDLManager"
+# User data lives outside the repository; see app_paths for overrides.
+APP_ROOT = app_paths.MANAGER_DATA_DIR
 CONFIG_DIR = APP_ROOT / "config"
-# Logs live beside this toolkit by default. With the requested installation path,
-# this resolves to E:\\AutoDL-SSH-Tools\\AutoDL-Toolkit\\logs.
-# Set AUTODL_TOOLKIT_LOG_DIR to override it without changing source code.
-TOOLKIT_ROOT = Path(__file__).resolve().parents[1]
-LOG_DIR = Path(os.environ.get("AUTODL_TOOLKIT_LOG_DIR") or TOOLKIT_ROOT / "logs")
+LOG_DIR = app_paths.LOG_DIR
 TUNNEL_DIR = APP_ROOT / "tunnels"
 INSTANCES_FILE = CONFIG_DIR / "instances.json"
 

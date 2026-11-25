@@ -4,11 +4,19 @@
 
 ## 未发布：统一工作台重构
 
+### 数据目录迁移
+
+- 新增 `app_paths.py` 统一解析用户数据目录，默认放在项目同级的 `AutoDLToolkit-Data\`，使程序与数据彻底分离，且不把盘符写死在业务模块中。
+- 默认结构：`grab\`（浏览器登录态、`tasks.db`、运行期 `worker.lock.db`）、`manager\`（`config\instances.json`、`tunnels\` 下的 PID 记录）、`logs\`（会话与隧道日志）。
+- 支持 `AUTODL_TOOLKIT_DATA_DIR` 统一覆盖，以及 `AUTODLGRAB_DATA`、`AUTODL_MANAGER_DATA_DIR`、`AUTODL_TOOLKIT_LOG_DIR` 的模块级覆盖；相对路径按项目目录解析。
+- 抢卡、SSH 实例记录、隧道 PID 与日志均改用新目录；SSH 私钥、`known_hosts` 和用户 SSH `config` 仍保留在 `%USERPROFILE%\.ssh\`，未迁移。
+- 原 `%LOCALAPPDATA%\AutoDLToolkit\grab\`、`%LOCALAPPDATA%\AutoDLManager\` 与项目 `logs\` 以非破坏性复制方式迁移，源数据完整保留。
+
 ### 后端整合
 
 - 抢卡后端迁入项目内 `grab\` 并改为正式 Python 包，内部模块使用相对导入，不再依赖同级 `AutoDLGrab-main\` 或 `sys.path` 注入。
 - `hub.py` 复用抢卡模块原有的 FastAPI 实例与 lifespan，在同一个应用上注册 SSH 路由、页面和静态资源；全项目保持一个服务、一个端口、一份排他锁。
-- 抢卡数据目录默认改为 `%LOCALAPPDATA%\AutoDLToolkit\grab\`，在导入应用前设置，仍支持 `AUTODLGRAB_DATA` 覆盖。
+- 抢卡数据目录默认改为 `<数据根目录>\grab\`，在导入应用前设置，仍支持 `AUTODLGRAB_DATA` 覆盖。
 - 用户数据（浏览器登录态、任务数据库）从原开发目录非破坏性迁移，原备份保持不动。
 
 ### 前端统一
@@ -36,7 +44,7 @@
 ### 测试
 
 - 测试合并为单一套件，覆盖抢卡、SSH、前端资源与统一应用集成。
-- 当前基线：117 项，112 通过，0 失败，5 项依赖 POSIX bash 的远程脚本测试在 Windows 下跳过。
+- 当前基线：128 项，123 通过，0 失败，5 项依赖 POSIX bash 的远程脚本测试在 Windows 下跳过。
 - 新增集成测试覆盖：单 FastAPI 实例与唯一路由、Grab lifespan 的 SQLite 排他锁与状态持久化、服务关闭后的资源释放、统一应用内的 SSH 接口，以及启动器依赖校验顺序。
 
 ### 已知现象

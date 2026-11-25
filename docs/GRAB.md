@@ -61,7 +61,7 @@
 
 ## 数据与保护
 
-- 默认数据目录：`%LOCALAPPDATA%\AutoDLToolkit\grab\`，可用 `AUTODLGRAB_DATA` 覆盖。
+- 默认数据目录：`<数据根目录>\grab\`（默认 `E:\AutoDL-SSH-Tools\AutoDLToolkit-Data\grab\`），可用 `AUTODLGRAB_DATA` 或 `AUTODL_TOOLKIT_DATA_DIR` 覆盖。
 - 目录内 `browser\` 为专用浏览器配置，`tasks.db` 保存当前任务状态，`worker.lock.db` 为运行期排他锁。
 - 服务启动时对 `worker.lock.db` 取得排他锁，防止两个进程同时恢复或提交同一任务。
 - 任务状态每次变化都写入 SQLite，提交前先落盘，响应不确定时进入“待核对”，按唯一实例名查询，不会自动重复下单。

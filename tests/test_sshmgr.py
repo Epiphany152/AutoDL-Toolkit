@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from sshmgr import api, codex, config, flows, keys, proc, sshconfig, store, tunnel  # noqa: E402
+import app_paths  # noqa: E402
 from sshmgr.config import Cancelled, Failure, Reporter  # noqa: E402
 from sshmgr.jobs import Job, JobManager  # noqa: E402
 
@@ -49,9 +50,9 @@ class TempPaths(unittest.TestCase):
 
 
 class DefaultConfigTests(unittest.TestCase):
-    def test_log_dir_defaults_to_toolkit_logs_directory(self):
+    def test_log_dir_defaults_to_unified_data_directory(self):
         override = __import__("os").environ.get("AUTODL_TOOLKIT_LOG_DIR")
-        expected = Path(override) if override else ROOT / "logs"
+        expected = Path(override) if override else app_paths.LOG_DIR
         self.assertEqual(config.LOG_DIR, expected)
 
 
