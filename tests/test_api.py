@@ -1,0 +1,323 @@
+"""api.py / hub.py 的接口集成测试。
+
+覆盖：请求保护（x-grab-panel / Origin）、任务取消、异常状态码映射、三种删除流程，
+以及 hub 的页面与静态资源。直接调用 ASGI 应用，不引入 httpx / TestClient 依赖。
+"""
+import asyncio
+import json
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from sshmgr import api, config, flows, sshconfig, store  # noqa: E402
+from sshmgr.config import Failure, Reporter  # noqa: E402
+from sshmgr.jobs import JOBS  # noqa: E402
+
+try:
+    import hub
+except Exception as error:  # 缺少 AutoDLGrab-main 或依赖时跳过，而不是让测试报错
+    hub = None
+    HUB_ERROR = f"{type(error).__name__}: {error}"
+else:
+    HUB_ERROR = ""
+
+PATHS = ("APP_ROOT", "CONFIG_DIR", "LOG_DIR", "TUNNEL_DIR", "INSTANCES_FILE",
+         "SSH_CONFIG", "KNOWN_HOSTS", "KEY_PATH", "PUB_KEY_PATH")
+LOOP = asyncio.new_event_loop()
+PANEL = {"x-grab-panel": "1"}
+SAME_ORIGIN = {"x-grab-panel": "1", "origin": "http://127.0.0.1:8765"}
+
+
+def asgi(method, path, body=None, headers=None, query=""):
+    """最小 ASGI 调用：返回 (状态码, 响应头, 响应体)。"""
+    payload = b"" if body is None else json.dumps(body).encode("utf-8")
+    raw = [(b"host", b"127.0.0.1:8765"), (b"content-type", b"application/json"),
+           (b"content-length", str(len(payload)).encode("ascii"))]
+    for name, value in (headers or {}).items():
+        raw.append((name.lower().encode("latin-1"), str(value).encode("latin-1")))
+    scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"},
+             "http_version": "1.1", "method": method, "scheme": "http",
+             "path": path, "raw_path": path.encode("utf-8"),
+             "query_string": query.encode("utf-8"), "root_path": "",
+             "headers": raw, "client": ("127.0.0.1", 50000), "server": ("127.0.0.1", 8765)}
+    sent = []
+    body_sent = False
+    finished = asyncio.Event()
+
+    async def receive():
+        nonlocal body_sent
+        if not body_sent:
+            body_sent = True
+            return {"type": "http.request", "body": payload, "more_body": False}
+        # 请求体只交付一次；等响应写完后再报告断开，否则 FileResponse 会误以为客户端提前离开。
+        await finished.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+        if message["type"] == "http.response.body" and not message.get("more_body"):
+            finished.set()
+
+    LOOP.run_until_complete(hub.app(scope, receive, send))
+    start = next(item for item in sent if item["type"] == "http.response.start")
+    response_headers = {key.decode("latin-1").casefold(): value.decode("latin-1")
+                        for key, value in start["headers"]}
+    data = b"".join(item.get("body", b"") for item in sent if item["type"] == "http.response.body")
+    return start["status"], response_headers, data
+
+
+class TempPaths(unittest.TestCase):
+    def setUp(self):
+        self.saved = {name: getattr(config, name) for name in PATHS}
+        self.temp = tempfile.TemporaryDirectory()
+        base = Path(self.temp.name)
+        config.APP_ROOT = base / "AutoDLManager"
+        config.CONFIG_DIR, config.LOG_DIR = config.APP_ROOT / "config", config.APP_ROOT / "logs"
+        config.TUNNEL_DIR, config.INSTANCES_FILE = config.APP_ROOT / "tunnels", config.APP_ROOT / "config" / "instances.json"
+        config.SSH_CONFIG, config.KNOWN_HOSTS = base / ".ssh" / "config", base / ".ssh" / "known_hosts"
+        config.KEY_PATH, config.PUB_KEY_PATH = base / ".ssh" / "key", base / ".ssh" / "key.pub"
+
+    def tearDown(self):
+        for name, value in self.saved.items():
+            setattr(config, name, value)
+        self.temp.cleanup()
+
+
+@unittest.skipUnless(hub, f"无法导入 hub：{HUB_ERROR}")
+class ApiTests(TempPaths):
+    def setUp(self):
+        super().setUp()
+        JOBS.current = None
+        config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+        config.TUNNEL_DIR.mkdir(parents=True, exist_ok=True)
+        config.SSH_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self):
+        job = JOBS.current
+        if job is not None and not job.finished_at:
+            job.cancel()
+            for _ in range(300):
+                if job.finished_at:
+                    break
+                time.sleep(0.01)
+        JOBS.current = None
+        super().tearDown()
+
+    def request(self, method, path, body=None, headers=None, query=""):
+        status, response_headers, data = asgi(method, path, body, headers, query)
+        parsed = json.loads(data) if data and "json" in response_headers.get("content-type", "") else None
+        return status, response_headers, parsed
+
+    def raw(self, method, path):
+        return asgi(method, path)
+
+    def seed(self, name="Box", host="a.example.com", port=1000):
+        instance = store.new_instance("root", host, port, name)
+        store.save_instance(instance, Reporter())
+        return instance
+
+    def delete(self, instance, mode):
+        return self.request("POST", "/api/ssh/instances/delete",
+                            {"host": instance.host, "port": instance.port,
+                             "name": instance.name, "mode": mode}, PANEL)
+
+    @staticmethod
+    def texts(payload):
+        return "\n".join(item["text"] for item in payload["messages"])
+
+    # ---- 请求保护 ----
+
+    def test_post_without_panel_header_is_rejected(self):
+        status, _, _ = self.request("POST", "/api/ssh/jobs/init",
+                                    {"mode": "new", "command": "ssh root@a.example.com", "name": ""})
+        self.assertEqual(status, 403)
+
+    def test_post_with_foreign_origin_is_rejected(self):
+        status, _, _ = self.request("POST", "/api/ssh/jobs/init",
+                                    {"mode": "new", "command": "ssh root@a.example.com", "name": ""},
+                                    {"x-grab-panel": "1", "origin": "http://evil.example"})
+        self.assertEqual(status, 403)
+
+    def test_post_with_panel_header_and_same_origin_is_allowed(self):
+        with patch.object(flows, "initialize", lambda job, *args: job.info("完成")):
+            status, _, payload = self.request("POST", "/api/ssh/jobs/init",
+                                              {"mode": "new", "command": "ssh root@a.example.com", "name": ""},
+                                              SAME_ORIGIN)
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["job"]["id"])
+
+    # ---- 任务取消与忙碌状态 ----
+
+    def test_cancel_marks_job_cancelled(self):
+        def waiting(job, *args):
+            job.confirm("等待取消")
+
+        with patch.object(flows, "initialize", waiting):
+            status, _, payload = self.request("POST", "/api/ssh/jobs/init",
+                                              {"mode": "new", "command": "ssh root@a.example.com", "name": ""},
+                                              SAME_ORIGIN)
+            self.assertEqual(status, 200)
+            job_id = payload["job"]["id"]
+            status, _, _ = self.request("POST", "/api/ssh/job/cancel", {"job_id": job_id}, SAME_ORIGIN)
+            self.assertEqual(status, 200)
+            snapshot = None
+            for _ in range(300):
+                _, _, payload = self.request("GET", "/api/ssh/job", query=f"job_id={job_id}")
+                snapshot = payload["job"]
+                if snapshot["state"] == "cancelled":
+                    break
+                time.sleep(0.01)
+        self.assertEqual(snapshot["state"], "cancelled")
+
+    def test_second_job_while_busy_returns_409(self):
+        def waiting(job, *args):
+            job.confirm("等待")
+
+        with patch.object(flows, "initialize", waiting):
+            status, _, payload = self.request("POST", "/api/ssh/jobs/init",
+                                              {"mode": "new", "command": "ssh root@a.example.com", "name": ""},
+                                              SAME_ORIGIN)
+            self.assertEqual(status, 200)
+            status, _, _ = self.request("POST", "/api/ssh/jobs/init",
+                                        {"mode": "new", "command": "ssh root@b.example.com", "name": ""},
+                                        SAME_ORIGIN)
+            self.assertEqual(status, 409)
+            self.request("POST", "/api/ssh/job/cancel", {"job_id": payload["job"]["id"]}, SAME_ORIGIN)
+
+    # ---- 异常状态码 ----
+
+    def test_unknown_instance_returns_404(self):
+        status, _, payload = self.request("POST", "/api/ssh/jobs/connect",
+                                          {"host": "nope.example.com", "port": 22}, PANEL)
+        self.assertEqual(status, 404)
+        self.assertIn("没有找到", payload["detail"])
+
+    def test_bad_ssh_command_returns_400(self):
+        status, _, _ = self.request("POST", "/api/ssh/jobs/init",
+                                    {"mode": "new", "command": "hello", "name": ""}, PANEL)
+        self.assertEqual(status, 400)
+
+    def test_store_failure_returns_500(self):
+        with patch.object(api, "load_instances", side_effect=Failure("配置坏了")):
+            status, _, payload = self.request("GET", "/api/ssh/instances")
+        self.assertEqual(status, 500)
+        self.assertEqual(payload["detail"], "配置坏了")
+
+    def test_oserror_returns_500(self):
+        with patch.object(api, "load_instances", side_effect=OSError("磁盘错误")):
+            status, _, payload = self.request("GET", "/api/ssh/instances")
+        self.assertEqual(status, 500)
+        self.assertIn("文件或进程操作失败", payload["detail"])
+
+    def test_answer_for_missing_job_returns_409(self):
+        status, _, _ = self.request("POST", "/api/ssh/job/answer",
+                                    {"job_id": "missing", "prompt_id": "1", "value": True}, PANEL)
+        self.assertEqual(status, 409)
+
+    # ---- 删除流程 ----
+
+    def test_delete_mode_1_keeps_alias_and_points_at_orphan_list(self):
+        instance = self.seed()
+        sshconfig.update_alias(instance, Reporter())
+        with patch.object(api, "tunnel_status", return_value={"running": True, "pid": 4242}):
+            status, _, payload = self.delete(instance, 1)
+        self.assertEqual(status, 200)
+        text = self.texts(payload)
+        self.assertIn("隧道和 SSH 配置保持不变", text)
+        self.assertIn("未关联隧道", text)
+        self.assertEqual(store.load_instances(), [])
+        self.assertTrue(sshconfig.points_to(instance))
+
+    def test_delete_mode_2_stops_tunnel_and_keeps_ssh_config(self):
+        instance = self.seed()
+        sshconfig.update_alias(instance, Reporter())
+        with patch.object(api, "stop_tunnel", return_value=True):
+            status, _, payload = self.delete(instance, 2)
+        self.assertEqual(status, 200)
+        text = self.texts(payload)
+        self.assertIn("已删除管理器记录并停止隧道", text)
+        self.assertIn("SSH 配置保持不变", text)
+        self.assertTrue(sshconfig.points_to(instance))
+
+    def test_delete_mode_3_removes_alias_and_reports_it(self):
+        instance = self.seed()
+        sshconfig.update_alias(instance, Reporter())
+        with patch.object(api, "stop_tunnel", return_value=True):
+            status, _, payload = self.delete(instance, 3)
+        self.assertEqual(status, 200)
+        text = self.texts(payload)
+        self.assertIn("已移除指向该实例的 autodl-current 别名", text)
+        self.assertNotIn("SSH 配置保持不变", text)
+        self.assertFalse(sshconfig.points_to(instance))
+
+    def test_delete_mode_3_reports_when_alias_points_elsewhere(self):
+        instance = self.seed("Box", "a.example.com", 1000)
+        other = self.seed("Other", "b.example.com", 2000)
+        sshconfig.update_alias(other, Reporter())
+        with patch.object(api, "stop_tunnel", return_value=False):
+            status, _, payload = self.delete(instance, 3)
+        self.assertEqual(status, 200)
+        self.assertIn("未指向该实例", self.texts(payload))
+        self.assertTrue(sshconfig.points_to(other))
+
+    # ---- 孤儿隧道 ----
+
+    def test_instances_include_proxy_port_and_orphans(self):
+        self.seed()
+        orphan = [{"name": "Ghost-22.pid", "pid": None, "running": False}]
+        with patch.object(api, "list_orphans", return_value=orphan):
+            status, _, payload = self.request("GET", "/api/ssh/instances")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["instances"][0]["proxy_port"], 7897)
+        self.assertEqual(payload["orphans"], orphan)
+
+    def test_stop_orphans_endpoint(self):
+        self.seed()
+        with patch.object(api, "stop_orphans", return_value=1) as stop:
+            status, _, _ = self.request("POST", "/api/ssh/orphans/stop", {}, PANEL)
+        self.assertEqual(status, 200)
+        stop.assert_called_once()
+
+    def test_orphans_are_hidden_while_a_job_is_running(self):
+        # 初始化会先启动隧道、最后才保存实例，任务进行中不能把它列为孤儿。
+        self.seed()
+
+        class Busy:
+            busy = True
+
+        with patch.object(api, "JOBS", Busy()), \
+             patch.object(api, "list_orphans", return_value=[{"name": "x.pid", "pid": 1, "running": True}]) as scan:
+            status, _, payload = self.request("GET", "/api/ssh/instances")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["orphans"], [])
+        scan.assert_not_called()
+
+    # ---- hub 页面与静态资源 ----
+
+    def test_ssh_page_and_assets_are_served(self):
+        status, _, data = self.raw("GET", "/ssh")
+        self.assertEqual(status, 200)
+        self.assertIn(b"orphanNotice", data)
+        status, headers, _ = self.raw("GET", "/hub/hub.css")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("cache-control"), "no-cache")
+
+    def test_grab_page_has_navigation(self):
+        status, _, data = self.raw("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn(b'class="hub-nav"', data)
+        self.assertIn(b'href="/ssh"', data)
+
+
+def tearDownModule():
+    LOOP.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,148 @@
+"""实例记录（instances.json）与 Windows SSH config 别名，格式与 PowerShell 版兼容。"""
+import json
+import os
+import re
+from dataclasses import dataclass
+from datetime import datetime
+
+from . import config as cfg
+from .config import Failure
+
+_USER = re.compile(r"[A-Za-z0-9._-]+")
+_HOST = re.compile(r"[A-Za-z0-9.-]+")
+
+
+@dataclass
+class Instance:
+    name: str
+    user: str
+    host: str
+    port: int
+    proxy_port: int = cfg.PROXY_PORT
+    work_dir: str = cfg.WORK_DIR
+    updated_at: str = ""
+
+    @property
+    def target(self):
+        return f"{self.user}@{self.host}"
+
+    def same_address(self, host, port):
+        return self.host.casefold() == str(host).casefold() and int(self.port) == int(port)
+
+    def validate(self):
+        # 用户名或主机名以 "-" 开头会被 ssh.exe 当成命令行选项，必须拒绝。
+        if not _USER.fullmatch(self.user) or self.user.startswith("-"):
+            raise Failure(f"SSH 用户名不合法：{self.user}")
+        if not _HOST.fullmatch(self.host) or self.host[0] in "-.":
+            raise Failure(f"SSH 主机名不合法：{self.host}")
+        if not 1 <= int(self.port) <= 65535:
+            raise Failure("SSH 端口不合法。")
+        if not 1 <= int(self.proxy_port) <= 65535:
+            raise Failure("代理端口不合法。")
+        work_dir = str(self.work_dir or "").strip()
+        if not work_dir.startswith("/") or "\n" in work_dir or "\r" in work_dir:
+            raise Failure("远程工作目录必须是不含换行的绝对路径。")
+        return self
+
+    @classmethod
+    def from_record(cls, record):
+        return cls(name=str(record.get("Name") or ""), user=str(record.get("User") or ""),
+                   host=str(record.get("Host") or ""), port=int(record.get("Port") or 22),
+                   proxy_port=int(record.get("ProxyPort") or cfg.PROXY_PORT),
+                   work_dir=str(record.get("WorkDir") or cfg.WORK_DIR),
+                   updated_at=str(record.get("UpdatedAt") or ""))
+
+    def to_record(self):
+        return {"Name": self.name, "User": self.user, "Host": self.host, "Port": int(self.port),
+                "ProxyPort": int(self.proxy_port), "WorkDir": self.work_dir, "UpdatedAt": self.updated_at}
+
+
+def parse_ssh_command(text):
+    """支持 `ssh -p PORT user@host` 与 `ssh user@host -p PORT`，返回 (user, host, port)。"""
+    line = (text or "").strip()
+    if not line:
+        raise Failure("没有输入 SSH 命令。")
+    port_match = re.search(r"(?:^|\s)-p\s+([0-9]+)", line)
+    port = int(port_match.group(1)) if port_match else 22
+    target = re.search(r"(?<!\S)(?P<target>[A-Za-z0-9._-]+@[A-Za-z0-9.-]+)(?!\S)", line)
+    if not target:
+        raise Failure("无法解析 SSH 命令。请粘贴类似：ssh -p 38960 root@region-42.seetacloud.com")
+    user, host = target.group("target").split("@", 1)
+    if not 1 <= port <= 65535:
+        raise Failure("SSH 端口不合法。")
+    return user, host, port
+
+
+def new_instance(user, host, port, name=""):
+    name = (name or "").strip() or f"AutoDL-{host}"
+    stamp = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    return Instance(name=name, user=user, host=host, port=port, updated_at=stamp).validate()
+
+
+def safe_name(instance):
+    """与 PowerShell 版 Get-InstanceSafeName 相同，用于隧道 PID 和日志文件名。"""
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", instance.name)
+    if not safe.strip():
+        safe = re.sub(r"[^A-Za-z0-9_-]", "_", instance.host)
+    return f"{safe}-{instance.port}"
+
+
+def load_instances():
+    path = cfg.INSTANCES_FILE
+    if not path.exists():
+        return []
+    try:
+        raw = path.read_text(encoding="utf-8-sig")
+        if not raw.strip():
+            return []
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            data = [data]
+        return [Instance.from_record(item) for item in data if isinstance(item, dict)]
+    except (TypeError, ValueError) as error:
+        raise Failure(f"实例配置文件格式错误：{path}（{error}）") from None
+
+
+def _write_instances(items):
+    cfg.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    # ensure_ascii：中文名称写成 \uXXXX 转义，Windows PowerShell 5.1 按任何编码读取都不会乱码。
+    text = json.dumps([item.to_record() for item in items], indent=4, ensure_ascii=True)
+    temp = cfg.INSTANCES_FILE.with_name(cfg.INSTANCES_FILE.name + ".tmp")
+    temp.write_text(text, encoding="utf-8")
+    os.replace(temp, cfg.INSTANCES_FILE)
+
+
+def save_instance(instance, reporter):
+    """按名称或 主机+端口 覆盖已有记录，否则追加（与 Save-Instance 相同）。"""
+    items = load_instances()
+    for index, item in enumerate(items):
+        if item.name.casefold() == instance.name.casefold() or item.same_address(instance.host, instance.port):
+            items[index] = instance
+            break
+    else:
+        items.append(instance)
+    _write_instances(items)
+    reporter.log_only(f"Saved instance: {instance.name} {instance.target}:{instance.port}")
+
+
+def _locate(items, host, port, name=None):
+    """优先按 名称+主机+端口 精确定位；文件里可能有两条同地址记录（与 PowerShell 版保存规则相同）。"""
+    matches = [index for index, item in enumerate(items) if item.same_address(host, port)]
+    exact = [index for index in matches if name is not None and items[index].name.casefold() == str(name).casefold()]
+    return (exact or matches or [None])[0]
+
+
+def find_instance(host, port, name=None):
+    items = load_instances()
+    index = _locate(items, host, port, name)
+    return None if index is None else items[index]
+
+
+def remove_instance(host, port, name=None):
+    items = load_instances()
+    index = _locate(items, host, port, name)
+    if index is None:
+        return None
+    removed = items.pop(index)
+    _write_instances(items)
+    return removed

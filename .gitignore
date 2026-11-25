@@ -1,0 +1,55 @@
+# Python virtual environments
+.venv/
+venv/
+
+# Python bytecode and tool caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local runtime data and browser state
+.local/
+data/
+browser/
+logs/*
+!logs/.gitkeep
+*.log
+*.db
+*.sqlite
+*.sqlite3
+
+# Local environment files (keep distributable templates)
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+
+# Credentials and browser login state
+*.pem
+*.key
+id_rsa
+id_ed25519
+cookies.txt
+cookie.json
+cookies.json
+storage_state.json
+
+# Playwright and test artifacts
+playwright-report/
+blob-report/
+test-results/
+browser-screenshots/
+_rea_test/
+
+# Windows artifacts
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# Archives and backups
+*.zip
