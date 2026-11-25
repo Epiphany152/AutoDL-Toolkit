@@ -18,14 +18,7 @@ sys.path.insert(0, str(ROOT))
 from sshmgr import api, config, flows, sshconfig, store  # noqa: E402
 from sshmgr.config import Failure, Reporter  # noqa: E402
 from sshmgr.jobs import JOBS  # noqa: E402
-
-try:
-    import hub
-except Exception as error:  # 缺少 AutoDLGrab-main 或依赖时跳过，而不是让测试报错
-    hub = None
-    HUB_ERROR = f"{type(error).__name__}: {error}"
-else:
-    HUB_ERROR = ""
+import hub  # noqa: E402
 
 PATHS = ("APP_ROOT", "CONFIG_DIR", "LOG_DIR", "TUNNEL_DIR", "INSTANCES_FILE",
          "SSH_CONFIG", "KNOWN_HOSTS", "KEY_PATH", "PUB_KEY_PATH")
@@ -89,7 +82,6 @@ class TempPaths(unittest.TestCase):
         self.temp.cleanup()
 
 
-@unittest.skipUnless(hub, f"无法导入 hub：{HUB_ERROR}")
 class ApiTests(TempPaths):
     def setUp(self):
         super().setUp()

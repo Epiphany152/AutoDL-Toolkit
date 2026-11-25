@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title data-i18n>AutoDL Grab · 本地控制台</title><link rel="stylesheet" href="/static/style.css">
+<script defer src="/static/i18n.js"></script><script defer src="/static/panel.js"></script></head><body>
+<header class="topbar"><div class="brand"><i class="chip" aria-hidden="true"></i><span>AutoDL <b>Grab</b></span></div>
+<div class="toolbar"><span class="local"><i aria-hidden="true"></i><span id="connection" role="status"><span data-i18n>本地控制台</span></span></span>
+<button id="login"><span data-i18n>打开 AutoDL 登录 ↗</span></button>
+<select id="language" aria-label="Language / 语言"><option value="zh-CN">中文</option><option value="en">English</option></select></div></header>
+<main>
+<div class="workspace-heading"><p><span data-i18n>AutoDL 普通算力市场</span></p><h1><span data-i18n>GPU 抢卡工作台</span></h1></div>
+<section class="layout"><form id="form" class="configuration">
+<section class="card resources"><div class="title"><h2><span data-i18n>租用配置</span></h2><button type="button" id="load"><span data-i18n>读取选项 ↻</span></button></div>
+<label><span data-i18n>创建方式</span><select id="mode"><option value="create" data-i18n>新建实例</option><option value="clone" data-i18n>克隆实例</option></select></label>
+<label id="regionField"><span data-i18n>限定地区</span><select id="region"><option value="" data-i18n>不限地区</option></select></label>
+<div id="cloneFields" hidden>
+<label><span data-i18n>源实例</span><select id="source"><option value="" data-i18n>登录后读取实例</option></select></label>
+<p id="sourceInfo" class="source-info" role="status"></p>
+<label class="check"><input id="copyDisk" type="checkbox" checked><span data-i18n>同时复制数据盘</span></label>
+<small><span data-i18n>系统盘自动复制，限定同地区抢卡。数据盘按源盘容量自动扩容，扩容费用计入预算。</span></small>
+</div>
+<fieldset id="gpu"><legend><span data-i18n>候选显卡型号（可多选）</span></legend><div id="models"><span data-i18n>登录后读取型号</span></div></fieldset>
+<label id="imageField"><span data-i18n>镜像</span><select required id="image"><option value="" data-i18n>请先选择显卡</option></select></label>
+<div class="pair"><label><span data-i18n>同机显卡数量</span><input type="number" id="count" min="1" step="1" value="1" required></label>
+<label><span data-i18n>数据盘可扩容下限（GB）</span><input id="disk" type="number" min="0.001" step="any" data-i18n-placeholder="选填，不限磁盘" placeholder="选填，不限磁盘"></label></div>
+</section>
+<section class="card schedule-card"><div class="title"><h2><span data-i18n>抢卡设置</span></h2></div>
+<label><span data-i18n>抢卡模式</span><select id="scheduleMode"><option value="immediate" data-i18n>立即抢卡</option><option value="daily" data-i18n>每日定时</option><option value="once" data-i18n>单次预约</option></select></label>
+<div id="dailyFields" class="pair" hidden>
+<label><span data-i18n>每日开始时间</span><input id="dailyStart" type="time" value="20:00" disabled></label>
+<label><span data-i18n>每日结束时间</span><input id="dailyEnd" type="time" value="02:00" disabled></label></div>
+<div id="onceFields" hidden>
+<div class="pair"><label><span data-i18n>预约日期</span><input id="onceDate" type="date" disabled></label>
+<label><span data-i18n>开始时间</span><input id="onceTime" type="time" disabled></label></div>
+<div class="pair"><label><span data-i18n>自动停止日期</span><input id="endDate" type="date" disabled></label>
+<label><span data-i18n>自动停止时间</span><input id="endTime" type="time" disabled></label></div></div>
+<small class="schedule-note" id="scheduleNote" hidden><span data-i18n>时间以运行服务的电脑本地时间为准；包含开始，不包含结束。每日定时支持跨午夜。</span></small>
+<div class="pair running-options">
+<label><span data-i18n>重试间隔（秒）</span><input type="number" id="interval" min="1" max="2147483647" step="1" value="30" required></label>
+<label><span data-i18n>整机每小时上限（元）</span><input id="limit" type="number" min="0.001" step="any" data-i18n-placeholder="选填，不限价" placeholder="选填，不限价"></label></div>
+<button hidden type="button" id="save"><span data-i18n>保存重试间隔</span></button>
+<div class="actions"><button type="button" id="preview"><span data-i18n>检查匹配</span></button><button class="primary" id="start" disabled><span data-i18n>开始抢卡 →</span></button></div>
+<small class="payment-note"><span data-i18n>开始后将自动按量租用一个实例，并产生 AutoDL 费用。</span></small>
+<p id="feedback" role="status" aria-live="polite"></p></section></form>
+<section class="card status" id="statusCard"><div class="title"><h2><span data-i18n>任务状态</span></h2><span id="phase" role="status"><span data-i18n>等待开始</span></span></div>
+<div class="clock"><div><span data-i18n>距离下次检查</span><strong id="timer">—</strong><small id="due"><span data-i18n>尚未安排</span></small></div><div><span data-i18n>已尝试</span><strong id="attempts"><span data-i18n>0 次</span></strong></div></div>
+<dl class="result"><dt><span data-i18n>最近结果</span></dt><dd id="message"><span data-i18n>等待开始</span></dd></dl>
+<dl class="details" id="submitErrorDetails" hidden><dt><span data-i18n>提交时的提示</span></dt><dd id="submitError"></dd></dl>
+<dl class="details"><dt><span data-i18n>当前调度模式</span></dt><dd id="scheduleLabel">—</dd></dl>
+<dl class="details" id="scheduleDetails" hidden>
+<dt><span data-i18n>计划开始时间</span></dt><dd id="plannedStart">—</dd>
+<dt><span data-i18n>计划结束时间</span></dt><dd id="plannedEnd">—</dd>
+<dt id="remainingLabel"><span data-i18n>调度倒计时</span></dt><dd id="scheduleRemaining">—</dd></dl>
+<dl class="details" id="orderDetails" hidden>
+<dt id="orderLabel" hidden><span data-i18n>订单标记</span></dt><dd id="order"></dd>
+<dt id="idLabel" hidden><span data-i18n>实例 ID</span></dt><dd id="instance"></dd></dl>
+<div class="controls"><button id="stop" hidden><span data-i18n>停止任务</span></button><button id="resume" hidden><span data-i18n>继续任务</span></button><button id="resolve" hidden><span data-i18n>已核对，结束任务</span></button></div>
+<a href="https://www.autodl.com/console/instance/list" target="_blank" rel="noreferrer"><span data-i18n>前往我的实例 ↗</span></a></section></section>
+</main></body></html>

@@ -1,6 +1,6 @@
-"""启动 AutoDL Toolkit（GPU 抢卡 + SSH 连接管理），并在浏览器中打开工作台。
+"""启动自包含的 AutoDL Toolkit，并在浏览器中打开工作台。
 
-逻辑沿用 AutoDLGrab-main/launch.py：先探测是否已在运行，再独占端口启动服务。
+先探测是否已在运行，再独占端口启动服务。
 """
 import asyncio
 import json
@@ -60,7 +60,7 @@ async def main():
     if existing:
         handle_existing(existing)
         return
-    import hub  # 导入时会加载 AutoDLGrab-main，找不到时抛出带说明的 RuntimeError
+    import hub
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):

@@ -2,12 +2,6 @@
 setlocal
 cd /d "%~dp0"
 title AutoDL Toolkit
-if defined AUTODLGRAB_ROOT goto venv
-if exist "..\AutoDLGrab-main\app.py" goto venv
-echo Cannot find ..\AutoDLGrab-main\app.py
-echo Keep this folder next to AutoDLGrab-main, or set AUTODLGRAB_ROOT to its location.
-goto failed
-:venv
 if exist ".venv\Scripts\python.exe" goto install
 set "PYTHON_CMD="
 call :try_python python

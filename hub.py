@@ -1,10 +1,5 @@
-"""AutoDL Toolkit：在 AutoDL Grab 的本地服务里加入「SSH 连接」页面。
-
-不复制、不修改 AutoDLGrab-main 的代码：直接导入它的 FastAPI 应用，再挂上 SSH 管理路由和页面。
-Grab 的登录浏览器配置和任务数据库仍在 AutoDLGrab-main/.local，与原版共用。
-"""
+"""AutoDL Toolkit：在同一个 FastAPI 应用中提供 GPU 抢卡和 SSH 管理。"""
 import os
-import sys
 from pathlib import Path
 
 from fastapi.responses import FileResponse, HTMLResponse
@@ -12,14 +7,14 @@ from fastapi.staticfiles import StaticFiles
 from starlette.routing import Route
 
 HERE = Path(__file__).resolve().parent
-GRAB_ROOT = Path(os.environ.get("AUTODLGRAB_ROOT") or HERE.parent / "AutoDLGrab-main").resolve()
-if not (GRAB_ROOT / "app.py").is_file():
-    raise RuntimeError(f"找不到 AutoDL Grab：{GRAB_ROOT}。请让本目录与 AutoDLGrab-main 位于同一个上级目录，"
-                       "或用环境变量 AUTODLGRAB_ROOT 指定其位置。")
-if str(GRAB_ROOT) not in sys.path:
-    sys.path.insert(0, str(GRAB_ROOT))
+_LOCAL = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+_data_override = os.environ.get("AUTODLGRAB_DATA", "").strip()
+_data_path = Path(_data_override).expanduser() if _data_override else _LOCAL / "AutoDLToolkit" / "grab"
+if not _data_path.is_absolute():
+    _data_path = HERE / _data_path
+os.environ["AUTODLGRAB_DATA"] = str(_data_path.resolve())
 
-import app as grab  # noqa: E402  AutoDLGrab-main/app.py
+from grab import app as grab  # noqa: E402
 
 from sshmgr.api import router as ssh_router  # noqa: E402
 
@@ -38,7 +33,7 @@ def nav_html(active):
 
 def grab_page():
     """返回 Grab 原版首页，并在顶栏插入页面切换导航。找不到插入点时原样返回。"""
-    html = (GRAB_ROOT / "static" / "index.html").read_text(encoding="utf-8")
+    html = (grab.ROOT / "static" / "index.html").read_text(encoding="utf-8")
     marker = '<div class="toolbar">'
     if marker in html and "</head>" in html:
         html = html.replace("</head>", '<link rel="stylesheet" href="/hub/hub.css"></head>', 1)
