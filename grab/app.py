@@ -8,7 +8,6 @@ from typing import Annotated, Literal
 
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -151,7 +150,7 @@ async def remote_error(request, error):
 
 @app.get("/")
 async def panel():
-    return FileResponse(ROOT / "static/index.html")
+    return FileResponse(ROOT.parent / "frontend" / "grab" / "index.html")
 
 
 @app.get("/static/i18n.js")
@@ -250,6 +249,3 @@ async def resume():
 async def resolve(config: Resolution):
     app.state.engine.clear_review(config.name)
     return app.state.engine.state
-
-
-app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")

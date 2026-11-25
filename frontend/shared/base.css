@@ -1,0 +1,29 @@
+/* Global reset and page-level typography/layout. */
+* { box-sizing: border-box; }
+html { min-height: 100%; background: var(--surface-page); }
+body {
+  min-width: 0;
+  min-height: 100vh;
+  min-height: 100dvh;
+  color: var(--text-primary);
+  background: var(--surface-page);
+}
+body, h1, h2, p, dl, dd { margin: 0; }
+[hidden] { display: none !important; }
+button, input, select { font: inherit; }
+button, select { cursor: pointer; }
+button:disabled, input:disabled, select:disabled { cursor: default; }
+main { max-width: var(--content-width); margin: auto; padding: 24px var(--gutter) 36px; }
+h1 { margin-top: 4px; font-size: clamp(24px, 2.15vw, 34px); line-height: 1.25; letter-spacing: -.03em; }
+h2 { font-size: clamp(16px, 1.2vw, 19px); line-height: 1.35; letter-spacing: -.02em; }
+dt { font-size: 13px; color: var(--text-secondary); }
+dd { overflow-wrap: anywhere; }
+small { display: block; color: var(--text-secondary); font-size: 12px; line-height: 1.6; }
+
+@media (min-width: 1100px) and (max-height: 850px) {
+  main { padding-block: 14px; }
+  h1 { font-size: 25px; }
+}
+@media (max-width: 720px) {
+  main { padding-top: 18px; }
+}
