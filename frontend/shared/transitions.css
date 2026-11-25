@@ -26,8 +26,8 @@ main { view-transition-name: page-content; }
 
 :active-view-transition-type(to-ssh)::view-transition-old(page-content) { animation-name: page-ssh-out; }
 :active-view-transition-type(to-ssh)::view-transition-new(page-content) { animation-name: page-ssh-in; }
-:active-view-transition-type(to-grab)::view-transition-old(page-content) { animation-name: page-ssh-in-reverse; }
-:active-view-transition-type(to-grab)::view-transition-new(page-content) { animation-name: page-ssh-out-reverse; }
+:active-view-transition-type(to-grab)::view-transition-old(page-content) { animation-name: page-ssh-out-reverse; }
+:active-view-transition-type(to-grab)::view-transition-new(page-content) { animation-name: page-ssh-in-reverse; }
 
 @keyframes page-grab-out { to { opacity: 0; } }
 @keyframes page-grab-in { from { opacity: 0; } }

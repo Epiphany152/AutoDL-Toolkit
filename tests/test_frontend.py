@@ -126,6 +126,31 @@ class AssetResponseTests(unittest.TestCase):
         self.assertNotIn("preventDefault", script)
         self.assertNotIn("fetch(", script)
 
+    def test_transition_direction_mapping(self):
+        """Old/new snapshot animation names must match the travel direction."""
+        css = self.assert_asset("/assets/shared/transitions.css")
+        pairs = {
+            "to-ssh": ("page-ssh-out", "page-ssh-in"),
+            "to-grab": ("page-ssh-out-reverse", "page-ssh-in-reverse"),
+        }
+        for direction, (old, new) in pairs.items():
+            for kind, expected in (("old", old), ("new", new)):
+                pattern = (r":active-view-transition-type\(" + direction + r"\)"
+                           r"::view-transition-" + kind + r"\(page-content\)\s*\{\s*"
+                           r"animation-name:\s*([\w-]+);")
+                match = re.search(pattern, css)
+                self.assertIsNotNone(match, f"缺少 {direction} 的 {kind} 映射")
+                self.assertEqual(match.group(1), expected,
+                                 f"{direction} 的 {kind} 快照动画写反：{match.group(1)} != {expected}")
+        keyframes = {
+            "page-ssh-out": r"@keyframes page-ssh-out\s*\{\s*to\s*\{[^}]*translateX\(-24px\)",
+            "page-ssh-in": r"@keyframes page-ssh-in\s*\{\s*from\s*\{[^}]*translateX\(24px\)",
+            "page-ssh-out-reverse": r"@keyframes page-ssh-out-reverse\s*\{\s*to\s*\{[^}]*translateX\(24px\)",
+            "page-ssh-in-reverse": r"@keyframes page-ssh-in-reverse\s*\{\s*from\s*\{[^}]*translateX\(-24px\)",
+        }
+        for name, pattern in keyframes.items():
+            self.assertRegex(css, pattern, f"{name} 的方向定义不符")
+
     def test_business_assets_and_no_cache(self):
         self.assert_asset("/assets/grab/grab.css", ".layout", "#models", ".status")
         self.assert_asset("/assets/grab/panel.js", 'fetch("/api/"', "scheduleConfig", "setInterval")
