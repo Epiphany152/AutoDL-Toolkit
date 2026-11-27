@@ -177,7 +177,7 @@ async def alert():
 
 @app.get("/api/options")
 async def options(gpu: list[str] | None = Query(default=None)):
-    account, models = await app.state.market.models()
+    account, models = await app.state.market.models(refresh=not gpu)
     images = []
     if gpu:
         if any(name not in models for name in gpu):

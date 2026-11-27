@@ -1,7 +1,9 @@
 """AutoDL ordinary marketplace adapter. All remote traffic uses the logged-in browser."""
 import asyncio
+import logging
 import os
 import re
+import time
 from contextvars import ContextVar
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -9,6 +11,7 @@ from .schedule import WindowClosed
 
 # Scoped to an Engine operation; reconciliation and other tasks remain unaffected.
 request_guard = ContextVar("request_guard", default=None)
+logger = logging.getLogger(__name__)
 
 
 def check_request_window():
@@ -39,6 +42,9 @@ ORDER_REJECTIONS = {"TORecharge", "TORealName", "AuthorizeFailed", "NoPermission
                     "PermissionDenied", "Unauthorized", "Forbidden", "InsufficientBalance",
                     "OrderUnpaidMoreThanThree"}
 GIB = 1024 ** 3
+MODEL_CACHE_TTL = 60
+IMAGE_CACHE_TTL = 120
+QUOTE_CONCURRENCY = 2
 
 
 def clone_reason(row, region):
@@ -127,10 +133,19 @@ class Market:
         self.driver = self.context = self.page = None
         self.bridge = None
         self.browser_lock = asyncio.Lock()
+        self._models_cache = None
+        self._models_lock = asyncio.Lock()
+        self._image_cache = {}
+        self._images_lock = asyncio.Lock()
+
+    def clear_catalog_cache(self):
+        self._models_cache = None
+        self._image_cache.clear()
 
     async def login(self):
         from playwright.async_api import async_playwright
 
+        self.clear_catalog_cache()
         async with self.browser_lock:
             if not self.context:
                 if not self.driver:
@@ -159,6 +174,7 @@ class Market:
 
     def _closed(self, *_):
         self.context = self.page = None
+        self.clear_catalog_cache()
 
     async def close(self):
         if self.context:
@@ -168,19 +184,26 @@ class Market:
 
     async def call(self, endpoint, body=None, account=None, params=None):
         check_request_window()
-        if self.bridge:
-            result = await self.bridge.call(endpoint, body, account, params)
-        else:
-            if not self.page or self.page.is_closed():
-                raise Pause("请打开专用浏览器登录，或从已登录的 AutoDL 标签页连接本地扩展。")
-            result = await self.page.evaluate("(" + REQUEST + ")", {
-                "endpoint": endpoint, "body": body, "account": account, "params": params})
-        if result["code"] == "MachineGpuNumUpdateFailed":
-            raise SoldOut()
-        if result["code"] != "Success":
-            error_type = SubmissionRejected if result["code"] in ORDER_REJECTIONS else Pause
-            raise error_type(str(result.get("msg") or result["code"])[:180])
-        return result
+        started = time.perf_counter()
+        transport = "extension" if self.bridge else "browser"
+        try:
+            if self.bridge:
+                result = await self.bridge.call(endpoint, body, account, params)
+            else:
+                if not self.page or self.page.is_closed():
+                    raise Pause("请打开专用浏览器登录，或从已登录的 AutoDL 标签页连接本地扩展。")
+                result = await self.page.evaluate("(" + REQUEST + ")", {
+                    "endpoint": endpoint, "body": body, "account": account, "params": params})
+            if result["code"] == "MachineGpuNumUpdateFailed":
+                raise SoldOut()
+            if result["code"] != "Success":
+                error_type = SubmissionRejected if result["code"] in ORDER_REJECTIONS else Pause
+                raise error_type(str(result.get("msg") or result["code"])[:180])
+            return result
+        finally:
+            elapsed = time.perf_counter() - started
+            if elapsed >= 1:
+                logger.info("AutoDL %s request via %s took %.2fs", endpoint, transport, elapsed)
 
     async def instance_rows(self, account, name=""):
         page = 1
@@ -259,20 +282,42 @@ class Market:
                     "cg_application_uuid": snapshot.get("cg_application_uuid") or "",
                     "cg_application_info": snapshot.get("cg_application_info") or {}}}
 
-    async def models(self):
-        reply = await self.call("machine/gpu_type")
-        return reply["account"], {g["gpu_name"]: g for g in reply["data"]}
+    async def models(self, refresh=False):
+        cached = self._models_cache
+        if not refresh and cached and time.monotonic() - cached[0] < MODEL_CACHE_TTL:
+            return cached[1], cached[2]
+        async with self._models_lock:
+            cached = self._models_cache
+            if not refresh and cached and time.monotonic() - cached[0] < MODEL_CACHE_TTL:
+                return cached[1], cached[2]
+            if refresh:
+                self.clear_catalog_cache()
+            reply = await self.call("machine/gpu_type")
+            account, models = reply["account"], {g["gpu_name"]: g for g in reply["data"]}
+            if cached and cached[1] != account:
+                self._image_cache.clear()
+            self._models_cache = (time.monotonic(), account, models)
+            return account, models
 
     async def images(self, gpu, account):
-        filters = {"cpu_arch": [gpu["cpu_arch"]], "chip_corp": [gpu["chip_corp"]]}
-        public = (await self.call("image/all", filters, account))["data"]
-        private = (await self.call("image/private/get", filters, account))["data"]
-        images = list(base_images(public or []))
-        for item in private or []:
-            images.append({"id": "private:" + item["image_uuid"], "label": "我的镜像 / " + item["name"],
-                           "cuda": item.get("cuda_v"), "arch": item.get("cpu_arch"),
-                           "chip": item.get("chip_corp")})
-        return images
+        key = (str(account), gpu["chip_corp"], gpu["cpu_arch"])
+        cached = self._image_cache.get(key)
+        if cached and time.monotonic() - cached[0] < IMAGE_CACHE_TTL:
+            return cached[1]
+        async with self._images_lock:
+            cached = self._image_cache.get(key)
+            if cached and time.monotonic() - cached[0] < IMAGE_CACHE_TTL:
+                return cached[1]
+            filters = {"cpu_arch": [gpu["cpu_arch"]], "chip_corp": [gpu["chip_corp"]]}
+            public = (await self.call("image/all", filters, account))["data"]
+            private = (await self.call("image/private/get", filters, account))["data"]
+            images = list(base_images(public or []))
+            for item in private or []:
+                images.append({"id": "private:" + item["image_uuid"], "label": "我的镜像 / " + item["name"],
+                               "cuda": item.get("cuda_v"), "arch": item.get("cpu_arch"),
+                               "chip": item.get("chip_corp")})
+            self._image_cache[key] = (time.monotonic(), images)
+            return images
 
     async def image_catalogs(self, names, models, account):
         catalogs = {}
@@ -282,6 +327,26 @@ class Market:
             if architecture not in catalogs:
                 catalogs[architecture] = {i["id"]: i for i in await self.images(gpu, account)}
         return catalogs
+
+    async def quote_candidate(self, host, expand, settings, source, region):
+        price = price_request(host, settings["count"], expand)
+        check_request_window()
+        try:
+            quote = (await self.call("order/price/preview", price, settings["account"]))["data"]
+        except SoldOut:
+            return None
+        try:
+            hourly, daily = quote_prices(quote, expand)
+        except (InvalidOperation, ValueError, TypeError, KeyError):
+            if expand:
+                raise Pause("扩容数据盘报价不完整，请检查 AutoDL 报价后重试。") from None
+            return None
+        if settings["limit"] is not None and hourly > Decimal(settings["limit"]):
+            return None
+        return {"gpu": host["gpu_name"], "machine": host["machine_id"], "price": str(hourly),
+                "region": host.get("region_name") or (source or region).get("region_name", ""),
+                "expand_gb": expand // GIB, "disk_daily_price": str(daily),
+                "price_info": price, "source": source}
 
     async def candidate(self, settings):
         account, models = await self.models()
@@ -318,6 +383,7 @@ class Market:
         while True:
             check_request_window()
             data = (await self.call("user/machine/list", query, account))["data"]
+            candidates = []
             for host in data["list"] or []:
                 name = host["gpu_name"]
                 if (source or region) and host.get("region_sign") not in signs:
@@ -327,27 +393,38 @@ class Market:
                     continue
                 expand = 0
                 if source and settings.get("copy_data_disk", True):
-                    # Expansion is billed in whole GiB. Free disk capacity varies by host.
                     required = max(0, source["data_disk_bytes"] - int(host["max_instance_disk_size"]))
                     expand = ((required + GIB - 1) // GIB) * GIB
                     if expand > int(host.get("max_data_disk_expand_size") or 0):
                         continue
-                price = price_request(host, settings["count"], expand)
-                check_request_window()
-                quote = (await self.call("order/price/preview", price, account))["data"]
-                # Undiscounted one-hour quote for the requested quantity is a conservative ceiling.
-                try:
-                    hourly, daily = quote_prices(quote, expand)
-                except (InvalidOperation, ValueError, TypeError, KeyError):
-                    if expand:
-                        raise Pause("扩容数据盘报价不完整，请检查 AutoDL 报价后重试。") from None
-                    continue
-                if settings["limit"] is not None and hourly > Decimal(settings["limit"]):
-                    continue
-                return {"gpu": name, "machine": host["machine_id"], "price": str(hourly),
-                        "region": host.get("region_name") or (source or region).get("region_name", ""),
-                        "expand_gb": expand // GIB, "disk_daily_price": str(daily),
-                        "price_info": price, "source": source}
+                candidates.append((host, expand))
+
+            if candidates:
+                # Keep market order. Probe the first host alone; use two read-only
+                # quotes in parallel only after it produces no usable candidate.
+                result = await self.quote_candidate(*candidates[0], settings, source, region)
+                if result:
+                    return result
+                concurrency = QUOTE_CONCURRENCY if not self.bridge else 1
+                for offset in range(1, len(candidates), concurrency):
+                    batch = candidates[offset:offset + concurrency]
+                    if concurrency == 1:
+                        result = await self.quote_candidate(*batch[0], settings, source, region)
+                        if result:
+                            return result
+                        continue
+                    tasks = [asyncio.create_task(
+                        self.quote_candidate(*item, settings, source, region)) for item in batch]
+                    try:
+                        for task in tasks:
+                            result = await task
+                            if result:
+                                return result
+                    finally:
+                        for task in tasks:
+                            if not task.done():
+                                task.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
             if not data["list"] or query["page_index"] * 90 >= data["result_total"]:
                 return None
             query["page_index"] += 1

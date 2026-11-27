@@ -8,7 +8,7 @@ const terminal = ["idle","success","stopped","expired"];
 let receivedAt = 0;
 let taskRequest, serviceOnline = false;
 let lastFeedback;
-let state, account, lastTask, optionsRevision = 0, pending = false;
+let state, account, lastTask, optionsRevision = 0, pending = false, imageTimer = null;
 let sources = [], sourcesAccount;
 const sourceStatuses = {shutdown:"已关机", shutdown_by_starting_error:"开机异常",
   shutdown_by_running_error:"意外宕机", re_init_failed:"重置失败", create_failed:"创建失败",
@@ -185,18 +185,33 @@ async function images() {
   if (result.account !== account) throw Error(t("账号发生变化，请重新读取选项。"));
   select("image", result.images, t("请选择镜像"), result.images.some(i => i.id === previous) ? previous : "");
 }
-el("gpu").onchange = () => images().catch(e => feedback(t(e.message),true));
+function cancelImageRefresh() {
+  if (imageTimer !== null) clearTimeout(imageTimer);
+  imageTimer = null;
+  ++optionsRevision;
+}
+function scheduleImages() {
+  if (imageTimer !== null) clearTimeout(imageTimer);
+  ++optionsRevision;
+  select("image", [], t("正在读取镜像"));
+  imageTimer = setTimeout(() => {
+    imageTimer = null;
+    images().catch(e => feedback(t(e.message),true));
+  }, 250);
+}
+el("gpu").onchange = scheduleImages;
 el("source").onchange = sourceDetails;
 el("mode").onchange = async () => {
-  ++optionsRevision;
+  cancelImageRefresh();
   updateMode();
   try {
     if (el("mode").value === "clone" && account) await loadSources();
     if (el("mode").value === "create") await Promise.all([images(), account && loadRegions()]);
   } catch (error) { feedback(t(error.message), true); }
 };
-action("login", async () => { await api("login", {}); feedback(t("在专用窗口登录后，点击「读取选项」。")); });
+action("login", async () => { cancelImageRefresh(); await api("login", {}); feedback(t("在专用窗口登录后，点击「读取选项」。")); });
 action("load", async () => {
+  cancelImageRefresh();
   const result = await api("options");
   if (account !== result.account) {
     el("region").length = 1;
