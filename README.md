@@ -210,7 +210,7 @@ Transition was aborted because of invalid state. ViewTransition opt-in disabled
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-当前基线：128 项测试，123 通过，0 失败，5 项依赖 POSIX bash 的远程脚本测试在 Windows 下跳过。
+当前基线：129 项测试，124 通过，0 失败，5 项依赖 POSIX bash 的远程脚本测试在 Windows 下跳过。
 
 测试覆盖：
 
