@@ -290,6 +290,15 @@ class ApiTests(TempPaths):
         self.assertEqual(store.load_instances(), [])
         self.assertTrue(sshconfig.points_to(instance))
 
+    def test_stop_reports_whether_the_tunnel_was_stopped(self):
+        instance = self.seed()
+        target = {"name": instance.name, "host": instance.host, "port": instance.port}
+        for stopped in (True, False):
+            with self.subTest(stopped=stopped), patch.object(api, "stop_tunnel", return_value=stopped):
+                code, _, result = self.request("POST", "/api/ssh/tunnel/stop", target, PANEL)
+                self.assertEqual(code, 200)
+                self.assertIs(result["stopped"], stopped)
+
     def test_delete_mode_2_stops_tunnel_and_keeps_ssh_config(self):
         instance = self.seed()
         sshconfig.update_alias(instance, Reporter())

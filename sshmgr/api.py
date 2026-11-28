@@ -291,11 +291,12 @@ def stop(request: Target):
     _ensure_idle()
     instance = _instance_or_404(request)
     reporter = Reporter()
-    if stop_tunnel(instance, reporter):
+    stopped = stop_tunnel(instance, reporter)
+    if stopped:
         reporter.warn("隧道停止后，后续新开的 Shell 会自动检测代理端口；已经打开的远程终端请执行 source ~/.bashrc 刷新当前代理环境。")
     elif not reporter.messages:
         reporter.warn("没有找到管理器为该实例启动、且仍在运行的隧道进程。")
-    return {"messages": reporter.messages}
+    return {"messages": reporter.messages, "stopped": stopped}
 
 
 @router.get("/log")

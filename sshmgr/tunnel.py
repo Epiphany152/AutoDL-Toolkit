@@ -397,12 +397,13 @@ def _wait_for_closed_port(instance, reporter, port):
 
 
 def start_reverse_tunnel(instance, reporter):
+    """建立或复用代理，并标明本地是否有对应的受管隧道。"""
     port = int(instance.proxy_port)
     reporter.step(f"检查 AutoDL 端口 {port} 是否已经能通过代理访问 ChatGPT")
     probe = test_remote_proxy(instance)
     if probe.state is ProxyState.HEALTHY:
         reporter.ok("远程代理已经可用，复用现有代理，不重复启动、不终止任何进程。")
-        return
+        return {True: "managed", False: "external", None: "unknown"}[tunnel_status(instance)["running"]]
     if probe.state is not ProxyState.PROXY_ENDPOINT_UNREACHABLE:
         raise Failure(proxy_failure_message(probe) +
                       " 为避免误伤有效隧道，未停止或清理现有隧道，也未启动新隧道。")
@@ -460,7 +461,7 @@ def start_reverse_tunnel(instance, reporter):
                     raise Failure(f"远程代理探测期间 SSH 隧道进程已退出。详情：{_details(paths)}")
                 ready = True
                 reporter.ok("SSH 反向隧道已建立，AutoDL 可以访问 ChatGPT。")
-                return
+                return "managed"
             if process.poll() is not None:
                 raise _tunnel_failure(port, _details(paths))
             if probe.state is ProxyState.UPSTREAM_HTTP_ERROR:

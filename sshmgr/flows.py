@@ -18,7 +18,7 @@ def connection_info(instance):
 def complete_setup(instance, job, auth=None):
     """对应 Complete-InstanceSetup -FullInitialization。"""
     test_local_clash(job, instance.proxy_port)
-    start_reverse_tunnel(instance, job)
+    proxy_source = start_reverse_tunnel(instance, job)
 
     job.step("执行远程环境检查与幂等初始化")
     initialize_remote(instance, job)
@@ -30,7 +30,7 @@ def complete_setup(instance, job, auth=None):
     # 而不是让 autodl-current 指向一条不存在的记录。
     save_instance(instance, job)
     update_alias(instance, job)
-    job.result = connection_info(instance)
+    job.result = {**connection_info(instance), "proxy_source": proxy_source}
     job.ok("实例配置已保存。SSH 隧道在后台运行；关闭本工具不会主动关闭隧道。")
     job.warn("Clash Verge 需要保持运行。若本地电脑关机、睡眠或网络断开，隧道会中断。")
 
