@@ -22,19 +22,17 @@
     <div class="toolbar">
       <span class="local" id="local"><i aria-hidden="true"></i><span id="connection" role="status">本地控制台</span></span>
       <button type="button" id="openLog" class="dark-button">本次启动日志</button>
+      <button type="button" id="openEnvironment" class="dark-button" popovertarget="environmentPanel">本地环境</button>
+      <section id="environmentPanel" popover="auto" aria-labelledby="openEnvironment">
+        <div id="metaInfo">正在读取本地环境…</div>
+      </section>
     </div>
   </header>
 
   <main>
-    <div class="workspace-header">
-      <div class="workspace-heading">
-        <h1>SSH 连接管理</h1>
-        <p>AutoDL 远程开发环境</p>
-      </div>
-      <div class="environment-summary">
-        <span class="environment-label">本地环境</span>
-        <div class="environment-chips" id="metaInfo" aria-label="本地环境信息"></div>
-      </div>
+    <div class="workspace-heading">
+      <h1>SSH 连接管理</h1>
+      <p>AutoDL 远程开发环境</p>
     </div>
     <p class="notice" id="toolsNotice" role="alert" hidden></p>
 
@@ -46,11 +44,11 @@
             <span class="count-badge" id="instanceCount" aria-label="实例数量">0</span>
           </div>
           <div class="instance-toolbar">
-            <label for="terminalShell">终端类型</label>
-            <select id="terminalShell">
-              <option value="powershell">PowerShell</option>
-              <option value="cmd">CMD</option>
-            </select>
+            <fieldset id="terminalShell" class="choice-list">
+              <legend>终端类型</legend>
+              <label><input type="radio" name="shell" value="powershell" checked>PowerShell</label>
+              <label><input type="radio" name="shell" value="cmd">CMD</label>
+            </fieldset>
             <button type="button" id="refresh">刷新 <span class="refresh-icon" aria-hidden="true">↻</span></button>
           </div>
         </div>
@@ -80,6 +78,7 @@
           <label>显示名称
             <input id="instanceName" maxlength="100" autocomplete="off" placeholder="选填，默认 AutoDL-主机名">
           </label>
+          <div id="initAuth" class="auth-fields"></div>
           <div class="actions single"><button class="primary" id="startInit">开始 →</button></div>
           <small>需要部署公钥时，右侧会提示输入实例 SSH 密码。密码只用于这一次连接，不会保存，也不会写入日志。</small>
           <p id="initFeedback" class="feedback" role="status" aria-live="polite"></p>
@@ -138,6 +137,35 @@
       </section>
     </section>
   </main>
+  <div id="copyFeedback" role="status" aria-live="polite"></div>
+
+  <template id="authFields">
+    <fieldset class="choice-list">
+      <legend>Codex 认证方式</legend>
+      <label><input type="radio" name="authMode" value="auto" checked>沿用远端认证（首次可登录 ChatGPT）</label>
+      <label><input type="radio" name="authMode" value="chatgpt">ChatGPT 账号</label>
+      <label><input type="radio" name="authMode" value="api_key">API Key</label>
+    </fieldset>
+    <fieldset class="api-fields" hidden disabled>
+      <label>Base URL<input name="baseUrl" type="url" placeholder="https://api.example.com/v1" required maxlength="2048" spellcheck="false"></label>
+      <label>API Key<input data-api-key type="password" autocomplete="off" spellcheck="false" required maxlength="4096"></label>
+      <small>密钥保存在远端当前用户的私有文件中。可用模型在 Codex 中选择。</small>
+    </fieldset>
+  </template>
+
+  <dialog id="authDialog" aria-labelledby="authTitle">
+    <form id="savedAuthForm">
+      <h2 id="authTitle">Codex 认证</h2>
+      <p id="authTarget" class="mono"></p>
+      <p id="authStatus" role="status"></p>
+      <div id="savedAuth" class="auth-fields"></div>
+      <p id="authFeedback" class="feedback" role="status"></p>
+      <div class="dialog-actions">
+        <button id="closeAuth" type="button">取消</button>
+        <button id="saveAuth" class="primary">应用到此实例</button>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="deleteDialog" aria-labelledby="deleteTitle">
     <form method="dialog" id="deleteForm">

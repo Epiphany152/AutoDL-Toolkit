@@ -286,8 +286,7 @@ class RemoteProxyConfigTests(unittest.TestCase):
         fake_codex.write_text(
             "#!/bin/bash\n"
             'if [ "$1" = "--version" ]; then echo "codex-cli test"; '
-            'elif [ "$1" = "login" ]; then printf "HTTP_PROXY=%s\\n" "${HTTP_PROXY-UNSET}"; '
-            'echo "Logged in using ChatGPT"; fi\n',
+            'printf "HTTP_PROXY=%s\\n" "${HTTP_PROXY-UNSET}"; fi\n',
             encoding="utf-8",
         )
         fake_codex.chmod(0o755)

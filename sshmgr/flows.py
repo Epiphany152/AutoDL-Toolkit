@@ -1,6 +1,7 @@
 """完整操作流程，步骤顺序与 PowerShell 版菜单 1/2/3 一致。"""
 from . import config as cfg
-from .codex import device_code_login, initialize_remote, test_codex_auth
+from .codex import initialize_remote
+from .codex_auth import AuthChoice, configure
 from .config import Cancelled
 from .keys import ensure_key_pair, install_public_key, test_key_auth
 from .proc import require_tools
@@ -14,7 +15,7 @@ def connection_info(instance):
             "identity_file": str(cfg.KEY_PATH), "work_dir": instance.work_dir, "alias": cfg.ALIAS}
 
 
-def complete_setup(instance, job):
+def complete_setup(instance, job, auth=None):
     """对应 Complete-InstanceSetup -FullInitialization。"""
     test_local_clash(job, instance.proxy_port)
     start_reverse_tunnel(instance, job)
@@ -23,12 +24,7 @@ def complete_setup(instance, job):
     initialize_remote(instance, job)
     job.ok("远程环境检查完成。")
 
-    ready = test_codex_auth(instance, job)
-    if not ready and job.confirm("尚未检测到 ChatGPT 登录。是否现在启动设备代码登录？"):
-        device_code_login(instance, job)
-        ready = test_codex_auth(instance, job)
-    if not ready:
-        job.warn("服务器初始化已完成，但 ChatGPT 认证仍待完成。可稍后在 AutoDL 终端运行：codex login --device-auth")
+    configure(instance, job, auth or AuthChoice())
 
     # 先落盘记录，再切换别名：即使别名写入失败，实例仍然可以在列表中重试连接，
     # 而不是让 autodl-current 指向一条不存在的记录。
@@ -39,7 +35,7 @@ def complete_setup(instance, job):
     job.warn("Clash Verge 需要保持运行。若本地电脑关机、睡眠或网络断开，隧道会中断。")
 
 
-def initialize(job, mode, user, host, port, name):
+def initialize(job, mode, user, host, port, name, auth=None):
     """菜单 2（克隆实例 / 更新连接）与菜单 3（新实例初始化）。"""
     require_tools()
     if mode == "clone":
@@ -53,7 +49,12 @@ def initialize(job, mode, user, host, port, name):
         install_public_key(instance, pub_line, job)
     # 记录和别名都由 complete_setup 在全部步骤成功后写入；初始化中途失败时
     # 不会留下「看起来已完成」的实例或指向未完成实例的 autodl-current。
-    complete_setup(instance, job)
+    complete_setup(instance, job, auth)
+
+
+def change_auth(job, instance, auth):
+    """独立修改这个远端用户的 Codex 认证，不重做初始化或切换 SSH 别名。"""
+    configure(instance, job, auth, saved=True)
 
 
 def connect_saved(job, instance):
