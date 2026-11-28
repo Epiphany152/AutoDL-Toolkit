@@ -137,16 +137,32 @@
     (password ? $("password") : $("yes")).focus();
   }
 
-  function renderResult(result) {
-    $("result").hidden = !result;
-    if (!result) return;
-    $("resultInfo").replaceChildren(SSH.infoRows([["显示名称", result.name], ["主机名", result.target],
-      ["SSH 端口", String(result.port)], ["身份文件", result.identity_file], ["远程目录", result.work_dir],
-      ["SSH 配置别名", result.alias]]));
-  }
+  let resultSignature = "";
+  SSH.syncResult = () => {
+    const result = job?.state === "done" && job.result;
+    const item = SSH.instances.find(i => i.alias && i.tunnel?.running === true) ||
+      (result?.proxy_source === "external" && SSH.instances.find(i => i.alias && i.tunnel?.running === false &&
+        i.name === result.name && `${i.user}@${i.host}` === result.target && i.port === result.port));
+    if (!item || !SSH.meta) {
+      $("result").hidden = true;
+      resultSignature = "";
+      return;
+    }
+    const rows = [["显示名称", item.name], ["主机名", `${item.user}@${item.host}`], ["SSH 端口", String(item.port)],
+      ["身份文件", SSH.meta.key_path], ["远程目录", item.work_dir], ["SSH 配置别名", SSH.meta.alias]];
+    if (!item.tunnel.running) rows.push(["代理来源", "连接时复用的远端代理（非本地受管隧道）"]);
+    const signature = JSON.stringify(rows);
+    if (signature !== resultSignature) {
+      $("resultInfo").replaceChildren(SSH.infoRows(rows));
+      resultSignature = signature;
+    }
+    $("result").hidden = false;
+  };
 
   function renderJob(data) {
     if (!data) {
+      job = null;
+      SSH.syncResult();
       $("jobCard").dataset.state = "idle";
       $("jobState").textContent = STATES.idle;
       renderProgress(null, "idle");
@@ -169,7 +185,7 @@
     $("jobCard").dataset.state = data.state;
     $("jobState").textContent = STATES[data.state] || data.state;
     renderPrompt(data.state === "waiting" ? data.prompt : null);
-    renderResult(data.result);
+    SSH.syncResult();
     renderProgress(data.progress, data.state);
     $("cancelJob").hidden = !isActive(data.state);
     SSH.setBusy(isActive(data.state));

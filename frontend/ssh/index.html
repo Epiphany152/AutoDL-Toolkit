@@ -146,11 +146,15 @@
       <label><input type="radio" name="authMode" value="chatgpt">ChatGPT 账号</label>
       <label><input type="radio" name="authMode" value="api_key">API Key</label>
     </fieldset>
-    <fieldset class="api-fields" hidden disabled>
-      <label>Base URL<input name="baseUrl" type="url" placeholder="https://api.example.com/v1" required maxlength="2048" spellcheck="false"></label>
-      <label>API Key<input data-api-key type="password" autocomplete="off" spellcheck="false" required maxlength="4096"></label>
-      <small>密钥保存在远端当前用户的私有文件中。可用模型在 Codex 中选择。</small>
-    </fieldset>
+    <div class="ssh-disclosure" inert>
+      <div class="disclosure-clip">
+        <fieldset class="api-fields" disabled>
+          <label>Base URL<input name="baseUrl" type="url" placeholder="https://api.example.com/v1" required maxlength="2048" spellcheck="false"></label>
+          <label>API Key<input data-api-key type="password" autocomplete="off" spellcheck="false" required maxlength="4096"></label>
+          <small>密钥保存在远端当前用户的私有文件中。可用模型在 Codex 中选择。</small>
+        </fieldset>
+      </div>
+    </div>
   </template>
 
   <dialog id="authDialog" aria-labelledby="authTitle">

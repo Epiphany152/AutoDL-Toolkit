@@ -812,7 +812,9 @@ class TunnelLifecycleTests(TempPaths):
              patch.object(tunnel, "stop_tunnel") as stop, \
              patch.object(tunnel, "remote_port_open") as port_probe, \
              patch.object(tunnel, "_launch") as launch:
-            tunnel.start_reverse_tunnel(self.instance, Reporter())
+            for running, source in [(True, "managed"), (False, "external"), (None, "unknown")]:
+                with self.subTest(running=running), patch.object(tunnel, "tunnel_status", return_value={"running": running}):
+                    self.assertEqual(tunnel.start_reverse_tunnel(self.instance, Reporter()), source)
         stop.assert_not_called()
         port_probe.assert_not_called()
         launch.assert_not_called()

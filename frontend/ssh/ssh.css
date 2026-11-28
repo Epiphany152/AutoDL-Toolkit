@@ -5,6 +5,7 @@
    top bars. Shared controls and navigation live in the shared stylesheets.
    ------------------------------------------------------------------------- */
 .ssh-page {
+  --ssh-inset: #f3f6f4;
   display: flex;
   width: 100%;
   min-height: 100vh;
@@ -136,6 +137,10 @@
 }
 
 .ssh-page .ssh-layout {
+  --field-border: #d9ddda;
+  --ssh-field: #c9cfcc;
+  --border-strong: #9daaa3;
+  --focus: var(--ssh-green);
   display: grid;
   min-height: 0;
   flex: 0 0 auto;
@@ -158,10 +163,10 @@
   flex-direction: column;
   padding: 18px 20px;
   overflow: hidden;
-  border: 1px solid var(--ssh-line);
-  border-radius: var(--ssh-radius);
-  background: #fff;
-  box-shadow: var(--ssh-shadow);
+  border: 1px solid #d7dcd9;
+  border-radius: 12px;
+  background: linear-gradient(180deg, #f3f7f4 0, #fff 76px);
+  box-shadow: inset 0 1px 0 #fff, 0 1px 2px rgb(28 36 32 / 8%), 0 5px 10px -6px rgb(28 36 32 / 17%);
   animation: ssh-rise .26s var(--ssh-ease) both;
   transition: border-color .2s var(--ssh-ease), box-shadow .2s var(--ssh-ease);
 }
@@ -169,7 +174,7 @@
 .ssh-page #initCard { animation-delay: 45ms; }
 .ssh-page #jobCard { animation-delay: 90ms; }
 .ssh-page #savedCard,
-.ssh-page #initCard { min-height: 420px; }
+.ssh-page #initCard { min-height: 420px; align-self: start; }
 
 .ssh-page .title {
   display: flex;
@@ -180,7 +185,7 @@
   gap: 10px;
   padding: 0 0 12px;
   margin: 0 0 14px;
-  border-bottom: 1px solid #eef3f0;
+  border-bottom: 1px solid #e5e9e6;
 }
 .ssh-page h2 {
   display: inline-flex;
@@ -194,10 +199,15 @@
   letter-spacing: -.012em;
 }
 .ssh-page .card-icon {
-  width: 17px;
-  height: 17px;
+  width: 26px;
+  height: 26px;
+  padding: 4px;
+  border: 1px solid #dbe4de;
+  border-radius: 7px;
+  background: linear-gradient(#fff, #edf3ee);
+  box-shadow: 0 1px 1px rgb(28 36 32 / 5%);
   flex: none;
-  color: #4d8a72;
+  color: #33654e;
   fill: none;
   opacity: .9;
   stroke: currentColor;
@@ -205,7 +215,7 @@
   stroke-linejoin: round;
   stroke-width: 1.7;
 }
-.ssh-page .section-heading { display: flex; align-items: center; gap: 8px; }
+.ssh-page .section-heading { display: flex; align-self: flex-start; align-items: center; gap: 8px; }
 .ssh-page .count-badge {
   display: inline-flex;
   min-width: 22px;
@@ -260,7 +270,7 @@
   border: 1px solid var(--ssh-field);
   border-radius: 9px;
   color: #223a34;
-  background: #fcfefd;
+  background: #fff;
   font-size: 13.5px;
   line-height: 1.4;
   transition: border-color var(--ssh-fast) var(--ssh-ease),
@@ -323,7 +333,7 @@
   padding: 4px;
   border: 1px solid var(--ssh-line);
   border-radius: 10px;
-  background: #f1f6f3;
+  background: #f0f3f1;
 }
 .ssh-page .mode-option { position: relative; min-width: 0; margin: 0; cursor: pointer; }
 .ssh-page .mode-option input {
@@ -386,21 +396,32 @@
 .ssh-page .mode-hint {
   grid-area: hint;
   min-height: 0;
-  padding: 10px 12px;
   margin: 0;
-  border: 1px solid #e3efe7;
-  border-left: 3px solid #6fb391;
-  border-radius: 9px;
-  color: #5c7067;
-  background: #f4faf6;
+  color: #58655e;
   font-size: 12.5px;
   line-height: 1.55;
 }
 .ssh-page #initForm > label:nth-of-type(1) { grid-area: command; margin: 0; }
 .ssh-page #initForm > label:nth-of-type(2) { grid-area: name; margin: 0; }
 .ssh-page #initAuth { grid-area: auth; }
-.ssh-page .auth-fields, .ssh-page .api-fields { display: grid; gap: 9px; min-width: 0; }
-.ssh-page .api-fields { margin: 0; padding: 0; border: 0; }
+.ssh-page .auth-fields, .ssh-page .api-fields { display: grid; min-width: 0; }
+.ssh-page .api-fields {
+  gap: 10px;
+  margin: 8px 0 0;
+  padding: 12px 14px;
+  border: 0;
+  border-top: 1px solid #d9e2dc;
+  border-radius: 0 0 8px 8px;
+  background: var(--ssh-inset);
+}
+.ssh-page .ssh-disclosure {
+  display: grid;
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition: grid-template-rows .22s var(--ssh-ease), opacity .18s ease-out, visibility .22s;
+}
+.ssh-page .ssh-disclosure[inert] { grid-template-rows: 0fr; opacity: 0; visibility: hidden; }
+.ssh-page .disclosure-clip { min-height: 0; overflow: hidden; }
 .ssh-page .auth-fields label { margin: 0; }
 .ssh-page .choice-list { min-width: 0; margin: 0; padding: 0; border: 0; }
 .ssh-page .choice-list legend { margin: 0 0 3px; padding: 0; color: #40574f; font-size: 12.5px; font-weight: 650; }
@@ -425,6 +446,7 @@
   cursor: pointer;
 }
 .ssh-page .choice-list input:focus-visible { outline: 2px solid var(--ssh-green); outline-offset: 2px; }
+.ssh-page .choice-list label:has(input:checked) { color: var(--ssh-green-strong); }
 .ssh-page #authStatus { font-size: 13px; }
 .ssh-page #initForm > small {
   grid-area: note;
@@ -510,16 +532,16 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   min-height: 0;
-  flex: 0 1 auto;
+  flex: none;
   align-content: start;
   gap: 9px;
   max-height: min(600px, calc(100dvh - 280px));
   overflow-y: auto;
-  margin: 0;
-  padding: 1px 4px 2px 0;
+  margin: -4px -10px;
+  padding: 5px 4px 6px;
   list-style: none;
   scrollbar-color: #c3d5cc transparent;
-  scrollbar-gutter: stable;
+  scrollbar-gutter: stable both-edges;
   scrollbar-width: thin;
 }
 .ssh-page .instances::-webkit-scrollbar { width: 9px; height: 9px; }
@@ -536,13 +558,18 @@
   background: #fff;
   transition: border-color var(--ssh-fast) var(--ssh-ease),
               box-shadow var(--ssh-fast) var(--ssh-ease),
-              background var(--ssh-fast) var(--ssh-ease);
+              background-color var(--ssh-fast) var(--ssh-ease);
 }
 .ssh-page .instance:hover {
   border-color: #c9ddd2;
   background: #fcfefc;
   box-shadow: var(--ssh-shadow-lift);
 }
+.ssh-page .instance:has(.tag.on) {
+  border-color: #a7d3b7;
+  box-shadow: 0 0 0 1px rgb(91 169 120 / 12%), 0 0 6px rgb(91 169 120 / 22%);
+}
+.ssh-page .instance:has(.tag.on):hover { border-color: #88bd9c; }
 .ssh-page .instance-head {
   display: flex;
   flex-wrap: wrap;
@@ -550,9 +577,9 @@
   gap: 5px 10px;
 }
 .ssh-page .instance-head strong {
-  color: #243a35;
-  font-size: 14.5px;
-  font-weight: 720;
+  color: #222c27;
+  font-size: 15.5px;
+  font-weight: 650;
   overflow-wrap: anywhere;
 }
 .ssh-page .mono {
@@ -560,7 +587,7 @@
   font-size: 12px;
   overflow-wrap: anywhere;
 }
-.ssh-page .instance-head .mono { color: #64776e; font-size: 13px; font-variant-numeric: tabular-nums; }
+.ssh-page .instance-head .mono { color: #495950; font-size: 13.5px; font-variant-numeric: tabular-nums; }
 .ssh-page .instance-address { min-width: 0; }
 .ssh-page .copy-value {
   display: inline;
@@ -591,41 +618,54 @@
 }
 .ssh-page .tag::before { width: 5px; height: 5px; flex: none; border-radius: 50%; background: currentColor; content: ""; }
 .ssh-page .tag.on { color: #176a49; background: #e8f5ec; }
-.ssh-page .tag.off { color: #80632d; background: #f8f2e6; }
-.ssh-page .tag.unknown { color: #667775; background: #eff2f1; }
-.ssh-page .tag.alias { color: #345f72; background: #eaf2f5; }
+.ssh-page .tag.off { color: #59655e; background: #f0f2f0; }
+.ssh-page .tag.unknown { color: #765a28; background: #f8f2e5; }
+.ssh-page .tag.alias { color: #515e57; background: #eef1ef; }
 .ssh-page .tag.alias::before { display: none; }
-.ssh-page .instance-actions { display: flex; gap: 4px; overflow-x: auto; }
+.ssh-page .instance-actions { display: flex; gap: 4px; overflow-x: auto; overflow-y: hidden; }
+.ssh-page .instance-actions button:enabled:active { transform: none; }
 .ssh-page .instance-toolbar { display: flex; align-items: center; gap: 14px; }
 .ssh-page #terminalShell { display: flex; align-items: center; gap: 12px; }
 .ssh-page .instance-actions button {
   flex: 1 0 auto;
   min-height: 32px;
   padding: 5px 6px;
-  border-radius: 8px;
+  border-radius: 7px;
   font-size: 12px;
-  font-weight: 680;
+  font-weight: 600;
   white-space: nowrap;
+}
+.ssh-page .instance-actions button:where(:not(.primary)) {
+  border-color: #e0e4e1;
+  color: #405047;
+  background: #fafbf9;
+}
+.ssh-page .instance-actions button:where(:not(.primary)):hover:enabled {
+  border-color: #adc3b6;
+  background: #eef4ef;
+}
+.ssh-page .instance-actions button[aria-expanded="true"] {
+  border-color: #c6d9cc;
+  color: var(--ssh-green-strong);
+  background: #eaf3ed;
 }
 .ssh-page .instance-actions button:focus-visible { outline-offset: -3px; }
 .ssh-page .instance-actions .primary { color: #fff; }
 .ssh-page .instance-actions .quiet-danger {
-  color: #995a4a;
-  border-color: #eadbd6;
-  background: #fff;
+  color: #904d43;
 }
 .ssh-page .instance-actions .quiet-danger:hover:enabled {
   border-color: #d9b9af;
   background: #fff7f4;
 }
-.ssh-page .instance-info {
-  padding: 10px 11px;
-  margin-top: 9px;
-  border: 1px solid #e6efea;
-  border-radius: 9px;
-  background: #f8fbf9;
+.ssh-page .instance > .ssh-disclosure { scroll-margin-block: 6px; }
+.ssh-page .details.instance-info {
+  padding: 12px;
+  margin-top: 10px;
+  border-top: 1px solid #d9e2dc;
+  border-radius: 0 0 8px 8px;
+  background: var(--ssh-inset);
 }
-.ssh-page .instance-info.reveal { animation: ssh-rise .18s var(--ssh-ease) both; }
 .ssh-page .details {
   display: grid;
   grid-template-columns: 80px minmax(0, 1fr);
@@ -837,19 +877,20 @@
   to { transform: translateX(300%); }
 }
 .ssh-page .log {
+  --log-surface: linear-gradient(180deg, #262a2c, #202325);
   min-height: 0;
   flex: 1 1 auto;
   overflow: auto;
-  padding: 10px 8px;
+  padding: 12px 10px;
   margin: 0;
-  border: 1px solid #223a31;
-  border-radius: 11px;
-  color: #d7e5de;
-  background: linear-gradient(180deg, #1a2f27, #15261f);
+  border: 1px solid #202426;
+  border-radius: 9px;
+  color: #e1e5e3;
+  background: var(--log-surface);
   font: 12.5px/1.62 Consolas, "Microsoft YaHei UI", monospace;
   list-style: none;
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 4%);
-  scrollbar-color: #3d5c4e transparent;
+  scrollbar-color: #535c5a transparent;
   scrollbar-gutter: stable;
   scrollbar-width: thin;
 }
@@ -857,22 +898,22 @@
 .ssh-page .log::-webkit-scrollbar-thumb {
   border: 2px solid transparent;
   border-radius: 99px;
-  background: #3d5c4e content-box;
+  background: #535c5a content-box;
 }
-.ssh-page .log::-webkit-scrollbar-thumb:hover { background-color: #4d7261; }
+.ssh-page .log::-webkit-scrollbar-thumb:hover { background-color: #67726f; }
 .ssh-page .log:empty {
   display: grid;
   padding: 24px;
   place-items: center;
   background:
     radial-gradient(rgb(255 255 255 / 5%) 1px, transparent 1px) 0 0 / 18px 18px,
-    linear-gradient(180deg, #1a2f27, #15261f);
+    var(--log-surface);
 }
 .ssh-page .log:empty::before {
   display: block;
   max-width: 360px;
   padding: 0;
-  color: #8ea59a;
+  color: #a6afad;
   content: "任务执行信息会显示在这里。选择实例连接，或填写 SSH 指令后开始。";
   font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif;
   font-size: 12px;
@@ -893,22 +934,22 @@
 .ssh-page .log li:hover { background: rgb(255 255 255 / 4%); }
 .ssh-page .log time {
   padding-top: 1px;
-  color: #7f9a8b;
-  font-size: 10.5px;
+  color: #a3aba9;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
   letter-spacing: .01em;
 }
-.ssh-page .log .lv-step { margin-top: 5px; color: #94d4f1; }
+.ssh-page .log .lv-step { margin-top: 5px; color: #eef1ef; }
 .ssh-page .log .lv-ok { color: #a5dfb4; }
 .ssh-page .log .lv-warn, .ssh-page .log .lv-ask { color: #f0ce83; }
 .ssh-page .log .lv-fail { color: #f0a394; font-weight: 700; }
-.ssh-page .log .lv-detail, .ssh-page .log .lv-info { color: #b3c5bb; }
-.ssh-page .log .lv-remote span { padding-left: 9px; border-left: 2px solid #496b5a; color: #c8dcd0; }
+.ssh-page .log .lv-detail, .ssh-page .log .lv-info { color: #c8cfcc; }
+.ssh-page .log .lv-remote span { padding-left: 9px; border-left: 2px solid #57615d; color: #d4dbd7; }
 .ssh-page .log .remote-ok span { color: #a5dfb4; }
 .ssh-page .log .remote-warn span { color: #f0ce83; }
 .ssh-page .log .remote-error span { color: #f0a394; }
 .ssh-page .log .lv-secret span { padding: 2px 6px; border-radius: 4px; color: #33280f; background: #f2dfa7; font-weight: 700; }
-.ssh-page .log .lv-secret a { color: #a7d6f4; }
+.ssh-page .log .lv-secret a { color: #28493d; text-decoration: underline; }
 .ssh-page .result-box {
   flex: 0 0 auto;
   padding: 10px 12px;
@@ -956,6 +997,7 @@
   backdrop-filter: blur(2px);
   animation: ssh-fade .18s ease both;
 }
+.ssh-page #authDialog::backdrop { background: transparent; }
 .ssh-page dialog h2 { margin: 0 0 10px; }
 .ssh-page dialog p { margin-bottom: 12px; }
 .ssh-page .radio { display: flex; align-items: flex-start; gap: 9px; margin-bottom: 10px; font-weight: 560; cursor: pointer; }
@@ -1096,9 +1138,4 @@
     flex: 0 0 clamp(220px, 30vh, 280px);
   }
 
-  /* Do not stretch the two configuration cards to match the taller result card. */
-  .ssh-page .ssh-layout:has(#result:not([hidden])) > #savedCard,
-  .ssh-page .ssh-layout:has(#result:not([hidden])) > #initCard {
-    align-self: start;
-  }
 }

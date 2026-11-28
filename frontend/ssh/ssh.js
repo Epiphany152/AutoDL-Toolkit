@@ -1,6 +1,6 @@
 "use strict";
 // SSH 连接管理：实例列表、初始化表单、删除与日志对话框。任务进度与网页交互见 ssh-job.js。
-const SSH = window.SSH = {meta: null, instances: [], orphans: [], busy: false, loadingList: false};
+const SSH = window.SSH = {meta: null, instances: [], orphans: [], busy: false};
 SSH.$ = id => document.getElementById(id);
 const $ = SSH.$;
 
@@ -23,10 +23,35 @@ SSH.api = async function api(path, body) {
   return data;
 };
 
+// 展开区由 CSS 连续改变高度。列表刷新、反馈文字等离散变化则从卡片当前可见高度过渡。
+const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+reducedMotion.addEventListener("change", event => {
+  if (event.matches) {
+    document.getAnimations().filter(animation => animation.id === "card-height").forEach(animation => animation.cancel());
+  }
+});
+
+function resizeCard(card, update) {
+  if (!card?.isConnected || reducedMotion.matches) {
+    update();
+    return;
+  }
+  const before = card.getBoundingClientRect().height;
+  card.getAnimations().find(animation => animation.id === "card-height")?.cancel();
+  update();
+  const after = card.getBoundingClientRect().height;
+  if (Math.abs(before - after) > 1) {
+    card.animate([{height: before + "px"}, {height: after + "px"}],
+      {id: "card-height", duration: 220, easing: "ease-out"});
+  }
+}
+
 SSH.feedback = (id, text, error = false) => {
   const node = $(id);
-  node.textContent = text || "";
-  node.classList.toggle("error", Boolean(error));
+  resizeCard(node.closest("#savedCard, #initCard"), () => {
+    node.textContent = text || "";
+    node.classList.toggle("error", Boolean(error));
+  });
 };
 SSH.messagesText = messages => (messages || []).map(message => message.text).join("\n");
 
@@ -89,14 +114,27 @@ function actionButton(text, act, className) {
 
 const expanded = new Set();
 const terminalStatus = new Map();
-const instanceKey = item => `${item.name}\n${item.host}:${item.port}`;
 let lastListSignature = "";
+let listRequest = 0;
+let infoScrollFrame = 0;
+
+function followInfoExpansion(panelId) {
+  // 轮询可能替换列表节点，每帧按同一实例的面板 ID 定位。
+  const panel = $(panelId);
+  if (!panel || panel.inert) return;
+  panel.scrollIntoView({block: "nearest", inline: "nearest", behavior: "instant"});
+  if (panel.getAnimations().length) {
+    infoScrollFrame = requestAnimationFrame(() => followInfoExpansion(panelId));
+  }
+}
 
 function renderTerminalStatus(row) {
   const state = terminalStatus.get(row.dataset.terminalId);
   const feedback = row.querySelector(".terminal-feedback");
-  feedback.textContent = state?.message || "";
-  feedback.classList.toggle("error", Boolean(state?.error));
+  resizeCard(row.closest("#savedCard"), () => {
+    feedback.textContent = state?.message || "";
+    feedback.classList.toggle("error", Boolean(state?.error));
+  });
   row.querySelector('[data-act="terminal"]').disabled = Boolean(state?.pending);
 }
 
@@ -168,11 +206,19 @@ function renderInstances() {
       ["远程目录", item.work_dir],
       ["SSH 别名", item.alias ? `${alias}（当前指向此实例）` : `${alias} 未指向此实例`]]);
     info.classList.add("instance-info");
-    info.hidden = !expanded.has(instanceKey(item));  // 定时刷新后保留已展开的连接信息
-    if (!info.hidden) actions.querySelector("[data-act=info]").textContent = "收起信息";
+    const panel = element("div", "ssh-disclosure");
+    panel.id = "connection-info-" + item.terminal_id;
+    panel.inert = !expanded.has(item.terminal_id);
+    const clip = element("div", "disclosure-clip");
+    clip.append(info);
+    panel.append(clip);
+    const infoButton = actions.querySelector("[data-act=info]");
+    infoButton.setAttribute("aria-controls", panel.id);
+    infoButton.setAttribute("aria-expanded", String(!panel.inert));
+    if (!panel.inert) infoButton.textContent = "收起信息";
     const terminalFeedback = element("p", "feedback terminal-feedback");
     terminalFeedback.setAttribute("role", "status");
-    row.append(head, tags, actions, terminalFeedback, info);
+    row.append(head, tags, actions, terminalFeedback, panel);
     renderTerminalStatus(row);
     fragment.append(row);
   }
@@ -201,25 +247,32 @@ function renderOrphans() {
     : `发现 ${orphans.length} 个过期的隧道记录。`;
 }
 
+function syncInstances() {
+  // 轮询在数据没有变化时不要重建列表，避免丢失展开动画、滚动位置和焦点。
+  const signature = JSON.stringify([SSH.instances, SSH.orphans, SSH.busy, SSH.meta?.alias]);
+  if (signature !== lastListSignature) {
+    if (lastListSignature) resizeCard($("savedCard"), renderInstances);
+    else renderInstances();
+    lastListSignature = signature;
+  }
+  SSH.syncResult?.();
+}
+
 SSH.loadInstances = async (manual = false) => {
-  if (SSH.loadingList) return;
-  SSH.loadingList = true;
+  const request = ++listRequest;
   if (manual) $("refresh").classList.add("is-loading");
   try {
     const data = await SSH.api("/api/ssh/instances");
+    if (request !== listRequest) return;
     SSH.instances = data.instances || [];
     SSH.orphans = data.orphans || [];
     SSH.setBusy(Boolean(data.busy));
-    // 10 秒轮询在数据没有变化时不要重建列表，避免闪烁、丢失滚动位置和焦点。
-    const signature = JSON.stringify([SSH.instances, SSH.orphans, Boolean(data.busy), SSH.meta ? SSH.meta.alias : ""]);
-    if (signature !== lastListSignature) {
-      lastListSignature = signature;
-      renderInstances();
-    }
-  } catch (error) { SSH.feedback("listFeedback", error.message, true); }
+    syncInstances();
+  } catch (error) {
+    if (request === listRequest) SSH.feedback("listFeedback", error.message, true);
+  }
   finally {
-    SSH.loadingList = false;
-    $("refresh").classList.remove("is-loading");
+    if (request === listRequest) $("refresh").classList.remove("is-loading");
   }
 };
 
@@ -259,12 +312,14 @@ $("instances").addEventListener("click", async event => {
   if (!item) return;
   const target = {host: item.host, port: item.port, name: item.name}, act = button.dataset.act;
   if (act === "info") {
-    const info = row.querySelector(".instance-info");
-    const open = info.hidden;
-    info.hidden = !open;
-    info.classList.toggle("reveal", open);
-    if (open) expanded.add(instanceKey(item)); else expanded.delete(instanceKey(item));
+    cancelAnimationFrame(infoScrollFrame);
+    const panel = $(button.getAttribute("aria-controls"));
+    const open = panel.inert;
+    panel.inert = !open;
+    if (open) expanded.add(item.terminal_id); else expanded.delete(item.terminal_id);
+    button.setAttribute("aria-expanded", String(open));
     button.textContent = open ? "收起信息" : "连接信息";
+    if (open) followInfoExpansion(panel.id);
     return;
   }
   if (act === "delete") { openDelete(item); return; }
@@ -275,7 +330,13 @@ $("instances").addEventListener("click", async event => {
   try {
     if (act === "connect") SSH.showJob((await SSH.api("/api/ssh/jobs/connect", target)).job);
     if (act === "stop") {
-      SSH.feedback("listFeedback", SSH.messagesText((await SSH.api("/api/ssh/tunnel/stop", target)).messages));
+      const response = await SSH.api("/api/ssh/tunnel/stop", target);
+      if (response.stopped) {
+        const current = SSH.instances.find(instance => instance.terminal_id === item.terminal_id);
+        if (current) current.tunnel = {running: false, pid: null};
+        syncInstances();
+      }
+      SSH.feedback("listFeedback", SSH.messagesText(response.messages));
       await SSH.loadInstances();
     }
   } catch (error) { SSH.feedback("listFeedback", error.message, true); }
@@ -289,7 +350,7 @@ const HINTS = {
 const selectedMode = () => document.querySelector('input[name="mode"]:checked').value;
 const updateHint = () => { $("modeHint").textContent = HINTS[selectedMode()]; };
 $("initForm").addEventListener("change", event => {
-  if (event.target.matches('input[name="mode"]')) updateHint();
+  if (event.target.matches('input[name="mode"]')) resizeCard($("initCard"), updateHint);
 });
 updateHint();
 
@@ -302,7 +363,7 @@ function mountAuthFields(id, allowAuto) {
   const url = fields.querySelector('[name="baseUrl"]'), key = fields.querySelector("[data-api-key]");
   function select(value) {
     mode.value = value;
-    fields.hidden = fields.disabled = value !== "api_key";
+    fields.closest(".ssh-disclosure").inert = fields.disabled = value !== "api_key";
     if (fields.disabled) key.value = "";
   }
   choices.addEventListener("change", () => select(mode.value));
