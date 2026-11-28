@@ -130,6 +130,41 @@ class ApiTests(TempPaths):
                                     {"mode": "new", "command": "ssh root@a.example.com", "name": ""})
         self.assertEqual(status, 403)
 
+    def test_terminal_uses_clicked_record_even_with_duplicate_addresses_and_another_alias(self):
+        self.seed("First")
+        second = self.seed("Second", "b.example.com", 2000)
+        self.seed("First", "b.example.com", 2000)
+        sshconfig.update_alias(self.seed("Other", "other.example.com", 3000), Reporter())
+        rows = self.request("GET", "/api/ssh/instances")[2]["instances"]
+        ids = {row["name"]: row["terminal_id"] for row in rows}
+        self.assertEqual(len(set(ids.values())), 3)
+        path = "/api/ssh/instances/terminal"
+        with patch.object(api.terminal, "open_terminal", side_effect=[True, False]) as launch:
+            for body, shell in [({"instance_id": ids["Second"]}, "powershell"),
+                                ({"instance_id": ids["Second"], "shell": "cmd"}, "cmd")]:
+                status, _, result = self.request("POST", path, body, SAME_ORIGIN)
+                self.assertEqual((status, result), (200, {"ok": True, "key_verified": shell == "powershell"}))
+                launch.assert_called_with(second, shell)
+            store.remove_instance(second.host, second.port, second.name)
+            self.assertEqual(self.request("POST", path, {"instance_id": ids["Second"]}, PANEL)[0], 404)
+            self.assertEqual(launch.call_count, 2)
+
+    def test_terminal_rejects_invalid_requests_and_reports_launch_failure(self):
+        self.seed()
+        row = self.request("GET", "/api/ssh/instances")[2]["instances"][0]
+        body = {"instance_id": row["terminal_id"]}
+        path = "/api/ssh/instances/terminal"
+        with patch.object(api.terminal, "open_terminal", side_effect=Failure("无法打开本地终端")) as launch:
+            for extra in ({"shell": "bash"}, {"command": "whoami"}, {"key_path": "some.key"},
+                          {"host": "other.example"}, {"password": "unused"}):
+                self.assertEqual(self.request("POST", path, {**body, **extra}, PANEL)[0], 422)
+            self.assertEqual(self.request("POST", path, body)[0], 403)
+            self.assertEqual(self.request("POST", path, body, {**PANEL, "origin":"http://example.com"})[0], 403)
+            self.assertEqual(self.request("POST", path, {"instance_id": "0" * 64}, PANEL)[0], 404)
+            launch.assert_not_called()
+            status, _, result = self.request("POST", path, body, PANEL)
+            self.assertEqual((status, result["detail"]), (500, "无法打开本地终端"))
+
     def test_post_with_foreign_origin_is_rejected(self):
         status, _, _ = self.request("POST", "/api/ssh/jobs/init",
                                     {"mode": "new", "command": "ssh root@a.example.com", "name": ""},

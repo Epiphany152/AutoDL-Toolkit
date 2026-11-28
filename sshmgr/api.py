@@ -8,11 +8,11 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import config as cfg
-from . import flows
+from . import flows, terminal
 from .config import SESSION_LOG, Failure, Reporter
 from .jobs import JOBS
 from .proc import tools
@@ -63,6 +63,12 @@ class DeleteRequest(Target):
     mode: Literal[1, 2, 3]
 
 
+class TerminalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    instance_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    shell: Literal["powershell", "cmd"] = "powershell"
+
+
 class AnswerRequest(BaseModel):
     job_id: str
     prompt_id: str
@@ -111,7 +117,8 @@ def instances():
             alias = points_to(item)
         except OSError:
             alias = False
-        rows.append({"name": item.name, "user": item.user, "host": item.host, "port": int(item.port),
+        rows.append({"terminal_id": terminal.instance_id(item),
+                     "name": item.name, "user": item.user, "host": item.host, "port": int(item.port),
                      "proxy_port": int(item.proxy_port), "work_dir": item.work_dir,
                      "updated_at": item.updated_at,
                      "tunnel": tunnel_status(item), "alias": alias})
@@ -145,6 +152,15 @@ def start_connect(request: Target):
     except Failure as error:
         _fail(409, str(error))
     return {"job": job.snapshot()}
+
+
+@router.post("/instances/terminal")
+def start_terminal(request: TerminalRequest):
+    for instance in load_instances():
+        if terminal.instance_id(instance) == request.instance_id:
+            key_verified = terminal.open_terminal(instance, request.shell)
+            return {"ok": True, "key_verified": key_verified}
+    _fail(404, "实例记录已变更或删除，请刷新列表。")
 
 
 @router.get("/job")

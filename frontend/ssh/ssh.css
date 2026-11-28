@@ -216,7 +216,8 @@
   font-weight: 750;
   font-variant-numeric: tabular-nums;
 }
-.ssh-page .title > button {
+.ssh-page .title > button,
+.ssh-page .instance-toolbar button {
   min-height: 30px;
   padding: 5px 10px;
   border-radius: 8px;
@@ -546,6 +547,9 @@
 .ssh-page .tag.alias { color: #345f72; background: #eaf2f5; }
 .ssh-page .tag.alias::before { display: none; }
 .ssh-page .instance-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.ssh-page .instance-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.ssh-page .instance-toolbar label { margin: 0; color: var(--ssh-muted); font-size: 12px; }
+.ssh-page .instance-toolbar select { width: auto; min-height: 30px; padding: 4px 8px; font-size: 12px; }
 .ssh-page .instance-actions button {
   min-height: 32px;
   padding: 5px 10px;
