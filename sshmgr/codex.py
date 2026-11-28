@@ -8,11 +8,10 @@ from pathlib import Path
 
 from .config import Cancelled, Failure
 from .keys import connect, paramiko_module
-from .proc import clean_line, run_ssh, ssh_command, stream
+from .proc import clean_line, ssh_command, stream
 from .tunnel import ProxyState, proxy_failure_message, test_remote_proxy
 
 REMOTE_INIT = Path(__file__).resolve().parent.parent / "remote_init.sh"
-LOGGED_IN = re.compile(r"Logged in using ChatGPT", re.I)
 DOWNLOAD_PROGRESS = re.compile(r"^CODEX_PROGRESS (\d+) (\d+)$")
 
 
@@ -46,19 +45,6 @@ def initialize_remote(instance, reporter):
         raise Failure("远程初始化脚本执行失败。")
 
 
-def test_codex_auth(instance, reporter):
-    reporter.step("检查 ChatGPT 账号认证状态")
-    code, out, err = run_ssh(instance, 'export PATH="$HOME/.local/bin:$PATH"; codex login status 2>&1', timeout=60)
-    text = (out + err).strip()
-    if LOGGED_IN.search(text):
-        reporter.ok("Codex 已使用 ChatGPT 账号登录。")
-        return True
-    reporter.warn("尚未检测到有效的 ChatGPT 登录状态。")
-    if text:
-        reporter.detail(text)
-    return False
-
-
 def device_code_login(instance, reporter, timeout=1200):
     """在服务器上运行 codex login --device-auth（分配伪终端），把输出实时显示到网页。
 
@@ -75,7 +61,7 @@ def device_code_login(instance, reporter, timeout=1200):
                "echo '[ERROR] AutoDL 代理端口不可用，请重新连接 SSH 隧道。'; exit 23; fi; "
                f"export HTTP_PROXY='http://127.0.0.1:{port}'; export HTTPS_PROXY='http://127.0.0.1:{port}'; "
                'export http_proxy="$HTTP_PROXY"; export https_proxy="$HTTPS_PROXY"; '
-               'export PATH="$HOME/.local/bin:$PATH"; codex login --device-auth')
+               'export PATH="$HOME/.local/bin:$PATH"; codex -c \'model_provider="openai"\' login --device-auth')
     paramiko = paramiko_module()
     try:
         client = connect(instance)
@@ -130,3 +116,4 @@ def device_code_login(instance, reporter, timeout=1200):
         reporter.warn("设备代码登录命令已退出，请检查上方提示。")
     else:
         reporter.ok("设备代码登录流程已结束。")
+    return exit_code == 0

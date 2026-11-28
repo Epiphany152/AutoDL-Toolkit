@@ -379,13 +379,6 @@ fi
 
 if command -v codex >/dev/null 2>&1; then
     echo "[INFO] Codex 版本：$(codex --version)"
-    status="$(codex login status 2>&1 || true)"
-    printf '%s\n' "$status"
-    if printf '%s\n' "$status" | grep -qi "Logged in using ChatGPT"; then
-        echo "CODEX_AUTH=OK"
-    else
-        echo "CODEX_AUTH=NEEDED"
-    fi
 else
     echo "[ERROR] Codex 安装后仍未找到 codex 命令。"
     exit 22

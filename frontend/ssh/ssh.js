@@ -11,7 +11,7 @@ function setOnline(online) {
 
 SSH.api = async function api(path, body) {
   const init = body === undefined ? {cache: "no-store"} : {
-    method: "POST", cache: "no-store", body: JSON.stringify(body),
+    method: "POST", cache: "no-store", redirect: "error", body: JSON.stringify(body),
     headers: {"content-type": "application/json", "x-grab-panel": "1"}
   };
   let response;
@@ -30,13 +30,35 @@ SSH.feedback = (id, text, error = false) => {
 };
 SSH.messagesText = messages => (messages || []).map(message => message.text).join("\n");
 
+let copyFeedbackTimer;
+function copyButton(label, value, className = "copy-value") {
+  const button = element("button", className, value);
+  button.type = "button";
+  button.title = "点击复制" + label;
+  button.setAttribute("aria-label", `复制${label}：${value}`);
+  button.addEventListener("click", async () => {
+    const feedback = $("copyFeedback");
+    try {
+      await navigator.clipboard.writeText(value);
+      feedback.textContent = "已复制" + label;
+    } catch {
+      feedback.textContent = "复制失败，请检查浏览器的剪贴板权限。";
+    }
+    feedback.classList.add("visible");
+    clearTimeout(copyFeedbackTimer);
+    copyFeedbackTimer = setTimeout(() => feedback.classList.remove("visible"), 1800);
+  });
+  return button;
+}
+
 SSH.infoRows = rows => {
   const list = document.createElement("dl");
   list.className = "details";
   for (const [label, value] of rows) {
     const term = document.createElement("dt"), detail = document.createElement("dd");
     term.textContent = label;
-    detail.textContent = value;
+    if (label === "主机名" || label === "SSH 端口") detail.append(copyButton(label, value));
+    else detail.textContent = value;
     detail.className = "mono";
     list.append(term, detail);
   }
@@ -47,7 +69,7 @@ SSH.setBusy = busy => {
   SSH.busy = busy;
   $("startInit").disabled = busy;
   $("stopOrphans").disabled = busy;
-  document.querySelectorAll("#instances button:is([data-act=connect], [data-act=stop], [data-act=delete])")
+  document.querySelectorAll("#instances button:is([data-act=connect], [data-act=auth], [data-act=stop], [data-act=delete])")
     .forEach(button => { button.disabled = busy; });
 };
 
@@ -92,7 +114,8 @@ async function openInstanceTerminal(row) {
   renderTerminalStatus(row);
   let feedback;
   try {
-    const result = await SSH.api("/api/ssh/instances/terminal", {instance_id: id, shell: $("terminalShell").value});
+    const shell = $("terminalShell").querySelector("input:checked").value;
+    const result = await SSH.api("/api/ssh/instances/terminal", {instance_id: id, shell});
     feedback = {message: result.key_verified
       ? "SSH 连接检查通过，终端正在连接该实例。"
       : "SSH 服务已响应，请在终端中完成身份验证。"};
@@ -112,9 +135,8 @@ function renderInstances() {
   const list = $("instances"), alias = SSH.meta ? SSH.meta.alias : "autodl-current";
   const scrollTop = list.scrollTop;
   const active = document.activeElement;
-  const focusKey = active && list.contains(active) && active.dataset.act
-    ? `${active.dataset.act}:${active.closest("li")?.dataset.terminalId ?? ""}`
-    : "";
+  const focusedRow = list.contains(active) ? active.closest("li") : null;
+  const buttonIndex = focusedRow ? Array.from(focusedRow.querySelectorAll("button")).indexOf(active) : -1;
   const fragment = document.createDocumentFragment();
   list.hidden = SSH.instances.length === 0;
   $("empty").hidden = SSH.instances.length > 0;
@@ -125,7 +147,9 @@ function renderInstances() {
     row.dataset.index = index;
     row.dataset.terminalId = item.terminal_id;
     const head = element("div", "instance-head");
-    head.append(element("strong", "", item.name || item.host), element("span", "mono", `${item.user}@${item.host}:${item.port}`));
+    const address = element("span", "mono instance-address");
+    address.append(copyButton("主机名", `${item.user}@${item.host}`), ":", copyButton("SSH 端口", String(item.port)));
+    head.append(element("strong", "", item.name || item.host), address);
     const tags = element("div", "tags"), tunnel = item.tunnel || {};
     if (tunnel.running === null || tunnel.running === undefined) tags.append(element("span", "tag unknown", "隧道进程状态未知"));
     else {
@@ -137,7 +161,7 @@ function renderInstances() {
     }
     if (item.alias) tags.append(element("span", "tag alias", `${alias} 指向此实例`));
     const actions = element("div", "instance-actions");
-    actions.append(actionButton("连接", "connect", "primary"), actionButton("终端", "terminal"), actionButton("连接信息", "info"),
+    actions.append(actionButton("连接", "connect", "primary"), actionButton("终端", "terminal"), actionButton("Codex 认证", "auth"), actionButton("连接信息", "info"),
       actionButton("停止隧道", "stop"), actionButton("删除…", "delete", "quiet-danger"));
     const info = SSH.infoRows([["主机名", `${item.user}@${item.host}`], ["SSH 端口", String(item.port)],
       ["代理端口", `127.0.0.1:${item.proxy_port}`], ["身份文件", SSH.meta ? SSH.meta.key_path : "—"],
@@ -154,10 +178,9 @@ function renderInstances() {
   }
   list.replaceChildren(fragment);
   list.scrollTop = scrollTop;
-  if (focusKey) {
-    const [act, id] = focusKey.split(":");
-    const target = id ? list.querySelector(`li[data-terminal-id="${CSS.escape(id)}"] [data-act="${act}"]`) : null;
-    target?.focus({preventScroll: true});
+  if (buttonIndex >= 0) {
+    const row = list.querySelector(`li[data-terminal-id="${CSS.escape(focusedRow.dataset.terminalId)}"]`);
+    row?.querySelectorAll("button")[buttonIndex]?.focus({preventScroll: true});
   }
   renderOrphans();
   SSH.setBusy(SSH.busy);
@@ -201,27 +224,33 @@ SSH.loadInstances = async (manual = false) => {
 };
 
 async function loadMeta() {
+  const panel = $("metaInfo");
+  delete panel.dataset.error;
   try {
     const meta = SSH.meta = await SSH.api("/api/ssh/meta");
-    const chips = [
-      ["密钥", meta.key_path],
+    const rows = [
+      ["密钥路径", meta.key_path],
       ["Clash 默认", `127.0.0.1:${meta.proxy_port}`],
       ["配置目录", meta.app_root],
       ["日志目录", meta.log_dir || "logs"]
     ].map(([label, value]) => {
-      const chip = element("span", "environment-chip");
-      const name = element("span", "environment-chip-label", label);
-      const detail = element("code", "", value);
-      detail.title = value;
-      chip.append(name, detail);
-      return chip;
+      const button = copyButton(label, value, "environment-row");
+      button.replaceChildren(element("span", "", label), element("code", "", value));
+      return button;
     });
-    $("metaInfo").replaceChildren(...chips);
+    panel.replaceChildren(...rows);
     $("toolsNotice").hidden = meta.tools_ready;
     $("toolsNotice").textContent = meta.tools_ready ? "" :
       `未找到 ${meta.missing_tools.join("、")}。请在 Windows 设置 → 系统 → 可选功能中安装 OpenSSH Client，并确认 curl.exe 可用。`;
-  } catch (error) { SSH.feedback("listFeedback", error.message, true); }
+  } catch (error) {
+    panel.textContent = error.message;
+    panel.dataset.error = "true";
+    SSH.feedback("listFeedback", error.message, true);
+  }
 }
+$("environmentPanel").addEventListener("beforetoggle", event => {
+  if (event.newState === "open" && $("metaInfo").dataset.error) loadMeta();
+});
 
 $("instances").addEventListener("click", async event => {
   const button = event.target.closest("button[data-act]");
@@ -239,6 +268,7 @@ $("instances").addEventListener("click", async event => {
     return;
   }
   if (act === "delete") { openDelete(item); return; }
+  if (act === "auth") { await openAuth(item); return; }
   if (act === "terminal") { await openInstanceTerminal(row); return; }
   SSH.feedback("listFeedback", "");
   button.disabled = true;
@@ -263,13 +293,81 @@ $("initForm").addEventListener("change", event => {
 });
 updateHint();
 
+function mountAuthFields(id, allowAuto) {
+  const container = $(id);
+  container.append($("authFields").content.cloneNode(true));
+  const choices = container.querySelector(".choice-list"), fields = container.querySelector(".api-fields");
+  if (!allowAuto) choices.querySelector('[value="auto"]').closest("label").remove();
+  const mode = choices.form.elements.namedItem("authMode");
+  const url = fields.querySelector('[name="baseUrl"]'), key = fields.querySelector("[data-api-key]");
+  function select(value) {
+    mode.value = value;
+    fields.hidden = fields.disabled = value !== "api_key";
+    if (fields.disabled) key.value = "";
+  }
+  choices.addEventListener("change", () => select(mode.value));
+  function takeValue() {
+    if (mode.value !== "api_key") return {mode: mode.value};
+    const auth = {mode: mode.value, base_url: url.value.trim(), api_key: key.value};
+    key.value = "";
+    return auth;
+  }
+  return {select, url, key, takeValue};
+}
+const initAuth = mountAuthFields("initAuth", true), savedAuth = mountAuthFields("savedAuth", false);
+window.addEventListener("pagehide", () => { initAuth.key.value = savedAuth.key.value = ""; });
+let authTarget = null;
+
+async function openAuth(item) {
+  const target = {instance_id: item.terminal_id};
+  authTarget = target;
+  $("savedAuthForm").reset();
+  savedAuth.select("chatgpt");
+  $("authTarget").textContent = item.name + " · " + item.user + "@" + item.host + ":" + item.port;
+  $("authStatus").textContent = "正在读取远端认证状态…";
+  SSH.feedback("authFeedback", "");
+  $("saveAuth").disabled = true;
+  $("savedAuth").inert = true;
+  $("authDialog").showModal();
+  try {
+    const state = await SSH.api("/api/ssh/instances/auth/status", target);
+    if (authTarget !== target) return;
+    $("authStatus").textContent = "当前状态：" + state.label;
+    savedAuth.select(["api_key", "missing_key", "openai_key"].includes(state.mode) ? "api_key" : "chatgpt");
+    savedAuth.url.value = state.base_url || "";
+    $("saveAuth").disabled = false;
+  } catch (error) {
+    if (authTarget === target) $("authStatus").textContent = error.message;
+  } finally {
+    if (authTarget === target) $("savedAuth").inert = false;
+  }
+}
+$("closeAuth").addEventListener("click", () => $("authDialog").close());
+$("authDialog").addEventListener("close", () => { authTarget = null; savedAuth.key.value = ""; });
+$("savedAuthForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  const target = authTarget;
+  if (!target || $("saveAuth").disabled) return;
+  $("saveAuth").disabled = true;
+  try {
+    const result = await SSH.api("/api/ssh/jobs/auth", {...target, auth: savedAuth.takeValue()});
+    if (authTarget === target) $("authDialog").close();
+    SSH.showJob(result.job);
+  } catch (error) {
+    if (authTarget === target) SSH.feedback("authFeedback", error.message, true);
+  } finally {
+    if (authTarget === target) $("saveAuth").disabled = false;
+  }
+});
+
 $("initForm").addEventListener("submit", async event => {
   event.preventDefault();
   SSH.feedback("initFeedback", "");
   $("startInit").disabled = true;
   try {
-    const body = {mode: selectedMode(), command: $("command").value.trim(), name: $("instanceName").value.trim()};
-    SSH.showJob((await SSH.api("/api/ssh/jobs/init", body)).job);
+    const body = {mode: selectedMode(), command: $("command").value.trim(), name: $("instanceName").value.trim(), auth: initAuth.takeValue()};
+    const result = await SSH.api("/api/ssh/jobs/init", body);
+    SSH.showJob(result.job);
   } catch (error) { SSH.feedback("initFeedback", error.message, true); }
   finally { $("startInit").disabled = SSH.busy; }
 });

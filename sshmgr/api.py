@@ -13,6 +13,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import config as cfg
 from . import flows, terminal
+from . import codex_auth
+from .codex_auth import AuthChoice
 from .config import SESSION_LOG, Failure, Reporter
 from .jobs import JOBS
 from .proc import tools
@@ -32,7 +34,12 @@ class SshRoute(APIRoute):
         async def route(request):
             try:
                 return await handler(request)
-            except (StarletteHTTPException, RequestValidationError):
+            except RequestValidationError:
+                # FastAPI 的默认 422 可能回显整个嵌套对象或原始输入（含 API Key）。
+                if request.url.path in ("/api/ssh/jobs/init", "/api/ssh/jobs/auth", "/api/ssh/instances/auth/status"):
+                    raise HTTPException(422, "请求格式错误，请检查实例和认证设置。") from None
+                raise
+            except StarletteHTTPException:
                 raise  # 由 FastAPI 正常返回 4xx
             except Failure as error:
                 raise HTTPException(status_code=500, detail=str(error)) from None
@@ -57,15 +64,23 @@ class InitRequest(BaseModel):
     mode: Literal["new", "clone"]
     command: str = Field(min_length=1, max_length=500)
     name: str = Field(default="", max_length=100)
+    auth: AuthChoice = Field(default_factory=AuthChoice)
 
 
 class DeleteRequest(Target):
     mode: Literal[1, 2, 3]
 
 
-class TerminalRequest(BaseModel):
+class InstanceId(BaseModel):
     model_config = ConfigDict(extra="forbid")
     instance_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class AuthRequest(InstanceId):
+    auth: AuthChoice
+
+
+class TerminalRequest(InstanceId):
     shell: Literal["powershell", "cmd"] = "powershell"
 
 
@@ -133,12 +148,13 @@ def instances():
 @router.post("/jobs/init")
 def start_init(request: InitRequest):
     try:
+        auth = request.auth.checked()
         user, host, port = parse_ssh_command(request.command)
     except Failure as error:
         _fail(400, str(error))
     title = "克隆实例 / 更新连接" if request.mode == "clone" else "新实例初始化"
     try:
-        job = JOBS.start(request.mode, title, flows.initialize, request.mode, user, host, port, request.name)
+        job = JOBS.start(request.mode, title, flows.initialize, request.mode, user, host, port, request.name, auth)
     except Failure as error:
         _fail(409, str(error))
     return {"job": job.snapshot()}
@@ -154,13 +170,39 @@ def start_connect(request: Target):
     return {"job": job.snapshot()}
 
 
+def saved_instance(instance_id):
+    for instance in load_instances():
+        if terminal.instance_id(instance) == instance_id:
+            return instance
+    _fail(404, "实例记录已变更或删除，请刷新列表。")
+
+
 @router.post("/instances/terminal")
 def start_terminal(request: TerminalRequest):
-    for instance in load_instances():
-        if terminal.instance_id(instance) == request.instance_id:
-            key_verified = terminal.open_terminal(instance, request.shell)
-            return {"ok": True, "key_verified": key_verified}
-    _fail(404, "实例记录已变更或删除，请刷新列表。")
+    instance = saved_instance(request.instance_id)
+    key_verified = terminal.open_terminal(instance, request.shell)
+    return {"ok": True, "key_verified": key_verified}
+
+
+@router.post("/instances/auth/status")
+def auth_status(request: InstanceId):
+    return codex_auth.status(codex_auth.remote(saved_instance(request.instance_id), "inspect"))
+
+
+@router.post("/jobs/auth")
+def change_auth(request: AuthRequest):
+    instance = saved_instance(request.instance_id)
+    try:
+        auth = request.auth.checked()
+        if auth.mode == "auto":
+            raise Failure("请选择要使用的认证方式。")
+    except Failure as error:
+        _fail(400, str(error))
+    try:
+        job = JOBS.start("auth", f"更新 Codex 认证：{instance.name}", flows.change_auth, instance, auth)
+    except Failure as error:
+        _fail(409, str(error))
+    return {"job": job.snapshot()}
 
 
 @router.get("/job")

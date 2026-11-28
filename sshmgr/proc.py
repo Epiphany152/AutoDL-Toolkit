@@ -45,10 +45,11 @@ def _decode(data):
     return data.decode("utf-8", errors="replace") if data else ""
 
 
-def run(args, timeout=120):
-    """运行本地命令，返回 (退出码, stdout, stderr)。stdin 固定为空，避免命令等待控制台输入。"""
+def run(args, timeout=120, *, input_bytes=None):
+    """运行本地命令。默认关闭 stdin；可显式通过管道传入数据。"""
     try:
-        done = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
+        done = subprocess.run(args, stdin=subprocess.DEVNULL if input_bytes is None else None,
+                              input=input_bytes, capture_output=True,
                               timeout=timeout, creationflags=NO_WINDOW)
     except subprocess.TimeoutExpired:
         return 124, "", f"命令超过 {timeout} 秒未结束，已终止。"
@@ -93,13 +94,13 @@ def stream(args, on_line, reporter, timeout):
     return process.returncode
 
 
-def ssh_args(instance, batch=True, tty=False):
+def ssh_args(instance, batch=True, tty=False, *, accept_new=True):
     """与 PowerShell 版 Get-SshCommonArgs 相同的 ssh 参数。"""
     return [
         "-p", str(instance.port),
         "-i", str(cfg.KEY_PATH),
         "-o", "IdentitiesOnly=yes",
-        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "StrictHostKeyChecking=accept-new" if accept_new else "StrictHostKeyChecking=yes",
         "-o", "ConnectTimeout=15",
         "-o", "ServerAliveInterval=30",
         "-o", "ServerAliveCountMax=3",
@@ -108,8 +109,8 @@ def ssh_args(instance, batch=True, tty=False):
     ]
 
 
-def ssh_command(instance, remote_command):
-    return [require_tools()["ssh"], *ssh_args(instance), instance.target, remote_command]
+def ssh_command(instance, remote_command, *, accept_new=True):
+    return [require_tools()["ssh"], *ssh_args(instance, accept_new=accept_new), instance.target, remote_command]
 
 
 def run_ssh(instance, remote_command, timeout=120):

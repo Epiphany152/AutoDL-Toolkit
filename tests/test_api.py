@@ -171,6 +171,35 @@ class ApiTests(TempPaths):
                                     {"x-grab-panel": "1", "origin": "http://evil.example"})
         self.assertEqual(status, 403)
 
+    def test_saved_codex_auth_targets_clicked_instance_and_never_echoes_credentials(self):
+        first = self.seed("First")
+        self.seed("Other", "other.example.com", 2222)
+        target = {"instance_id": api.terminal.instance_id(first)}
+        state = {"config": "", "login": "chatgpt", "home": "/home/test/.codex", "keys": []}
+        with patch.object(api.codex_auth, "remote", return_value=state) as remote:
+            status, _, data = self.request("POST", "/api/ssh/instances/auth/status", target, PANEL)
+            self.assertEqual((status, data["mode"]), (200, "chatgpt"))
+            self.assertEqual(set(data), {"mode", "label", "base_url"})
+            remote.assert_called_once_with(first, "inspect")
+        key = "dummy-private-value"
+        choice = {"mode": "api_key", "base_url": "https://example.invalid/v1", "api_key": key}
+        with patch.object(flows, "change_auth") as change:
+            code, _, data = self.request("POST", "/api/ssh/jobs/auth", {**target, "auth": choice}, PANEL)
+            self.assertEqual(code, 200)
+            for _ in range(100):
+                if change.called:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(change.call_args.args[1], first)
+            self.assertNotIn(key, json.dumps(data))
+        for path, addr in [("/api/ssh/jobs/auth", target), ("/api/ssh/jobs/init", {"mode":"new","command":"ssh root@test"})]:
+            for invalid in ({**choice, "unexpected": key}, {**choice, "base_url": "http://public.invalid"}):
+                code, _, data = self.request("POST", path, {**addr, "auth": invalid}, PANEL)
+                self.assertIn(code, (400, 422))
+                self.assertNotIn(key, json.dumps(data))
+        code, _, _ = self.request("POST", "/api/ssh/jobs/auth", {"instance_id":"0"*64,"auth":choice}, PANEL)
+        self.assertEqual(code, 404)
+
     def test_post_with_panel_header_and_same_origin_is_allowed(self):
         with patch.object(flows, "initialize", lambda job, *args: job.info("完成")):
             status, _, payload = self.request("POST", "/api/ssh/jobs/init",
