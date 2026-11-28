@@ -66,15 +66,54 @@ function actionButton(text, act, className) {
 }
 
 const expanded = new Set();
+const terminalStatus = new Map();
 const instanceKey = item => `${item.name}\n${item.host}:${item.port}`;
 let lastListSignature = "";
+
+function renderTerminalStatus(row) {
+  const state = terminalStatus.get(row.dataset.terminalId);
+  const feedback = row.querySelector(".terminal-feedback");
+  feedback.textContent = state?.message || "";
+  feedback.classList.toggle("error", Boolean(state?.error));
+  row.querySelector('[data-act="terminal"]').disabled = Boolean(state?.pending);
+}
+
+// 轮询可能重建或重排列表，每次都按实例 ID 更新当前卡片。
+function refreshTerminalStatus(id) {
+  const row = $("instances").querySelector(`li[data-terminal-id="${CSS.escape(id)}"]`);
+  if (row) renderTerminalStatus(row);
+  else terminalStatus.delete(id);
+}
+
+async function openInstanceTerminal(row) {
+  const id = row.dataset.terminalId;
+  if (terminalStatus.get(id)?.pending) return;
+  terminalStatus.set(id, {pending: true, message: "正在检查实例的 SSH 连接…"});
+  renderTerminalStatus(row);
+  let feedback;
+  try {
+    const result = await SSH.api("/api/ssh/instances/terminal", {instance_id: id, shell: $("terminalShell").value});
+    feedback = {message: result.key_verified
+      ? "SSH 连接检查通过，终端正在连接该实例。"
+      : "SSH 服务已响应，请在终端中完成身份验证。"};
+  } catch (error) {
+    feedback = {message: error.message, error: true};
+  }
+  terminalStatus.set(id, feedback);
+  refreshTerminalStatus(id);
+  setTimeout(() => {
+    if (terminalStatus.get(id) !== feedback) return;
+    terminalStatus.delete(id);
+    refreshTerminalStatus(id);
+  }, feedback.error ? 6000 : 3000);
+}
 
 function renderInstances() {
   const list = $("instances"), alias = SSH.meta ? SSH.meta.alias : "autodl-current";
   const scrollTop = list.scrollTop;
   const active = document.activeElement;
   const focusKey = active && list.contains(active) && active.dataset.act
-    ? `${active.dataset.act}:${active.closest("li")?.dataset.index ?? ""}`
+    ? `${active.dataset.act}:${active.closest("li")?.dataset.terminalId ?? ""}`
     : "";
   const fragment = document.createDocumentFragment();
   list.hidden = SSH.instances.length === 0;
@@ -84,6 +123,7 @@ function renderInstances() {
   for (const [index, item] of SSH.instances.entries()) {
     const row = element("li", "instance");
     row.dataset.index = index;
+    row.dataset.terminalId = item.terminal_id;
     const head = element("div", "instance-head");
     head.append(element("strong", "", item.name || item.host), element("span", "mono", `${item.user}@${item.host}:${item.port}`));
     const tags = element("div", "tags"), tunnel = item.tunnel || {};
@@ -97,7 +137,7 @@ function renderInstances() {
     }
     if (item.alias) tags.append(element("span", "tag alias", `${alias} 指向此实例`));
     const actions = element("div", "instance-actions");
-    actions.append(actionButton("连接", "connect", "primary"), actionButton("连接信息", "info"),
+    actions.append(actionButton("连接", "connect", "primary"), actionButton("终端", "terminal"), actionButton("连接信息", "info"),
       actionButton("停止隧道", "stop"), actionButton("删除…", "delete", "quiet-danger"));
     const info = SSH.infoRows([["主机名", `${item.user}@${item.host}`], ["SSH 端口", String(item.port)],
       ["代理端口", `127.0.0.1:${item.proxy_port}`], ["身份文件", SSH.meta ? SSH.meta.key_path : "—"],
@@ -106,14 +146,17 @@ function renderInstances() {
     info.classList.add("instance-info");
     info.hidden = !expanded.has(instanceKey(item));  // 定时刷新后保留已展开的连接信息
     if (!info.hidden) actions.querySelector("[data-act=info]").textContent = "收起信息";
-    row.append(head, tags, actions, info);
+    const terminalFeedback = element("p", "feedback terminal-feedback");
+    terminalFeedback.setAttribute("role", "status");
+    row.append(head, tags, actions, terminalFeedback, info);
+    renderTerminalStatus(row);
     fragment.append(row);
   }
   list.replaceChildren(fragment);
   list.scrollTop = scrollTop;
   if (focusKey) {
-    const [act, index] = focusKey.split(":");
-    const target = index !== "" ? list.querySelector(`li[data-index="${index}"] [data-act="${act}"]`) : null;
+    const [act, id] = focusKey.split(":");
+    const target = id ? list.querySelector(`li[data-terminal-id="${CSS.escape(id)}"] [data-act="${act}"]`) : null;
     target?.focus({preventScroll: true});
   }
   renderOrphans();
@@ -196,6 +239,7 @@ $("instances").addEventListener("click", async event => {
     return;
   }
   if (act === "delete") { openDelete(item); return; }
+  if (act === "terminal") { await openInstanceTerminal(row); return; }
   SSH.feedback("listFeedback", "");
   button.disabled = true;
   try {

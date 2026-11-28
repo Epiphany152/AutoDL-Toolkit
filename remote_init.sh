@@ -357,21 +357,10 @@ exec "$real_curl" "${forward[@]}"
 WRAPPER
     sed -i "s|__REAL_CURL__|$real_curl|" "$progress_bin/curl"
     chmod +x "$progress_bin/curl"
-    printf 'n\n' > /tmp/codex-install.in
-    CODEX_INSTALLER_USE_RELEASES_OPENAI_COM="${CODEX_INSTALLER_USE_RELEASES_OPENAI_COM:-0}" \
-        PATH="$progress_bin:$PATH" sh /tmp/codex-install.sh < /tmp/codex-install.in &
-    install_pid=$!
-    started=$(date +%s)
-    echo "[INFO] 正在下载/安装 Codex CLI；下载进度会实时显示，另每 5 秒报告一次等待时间。"
-    while kill -0 "$install_pid" 2>/dev/null; do
-        sleep 5
-        kill -0 "$install_pid" 2>/dev/null || break
-        now=$(date +%s)
-        echo "[INFO] Codex CLI 仍在下载/安装（已等待 $((now - started)) 秒）..."
-    done
+    echo "[INFO] 正在下载并安装 Codex CLI。"
     install_status=0
-    wait "$install_pid" || install_status=$?
-    rm -f /tmp/codex-install.in
+    CODEX_INSTALLER_USE_RELEASES_OPENAI_COM="${CODEX_INSTALLER_USE_RELEASES_OPENAI_COM:-0}" \
+        PATH="$progress_bin:$PATH" sh /tmp/codex-install.sh <<< n || install_status=$?
     rm -rf "$progress_bin"
     if [ "$install_status" -ne 0 ]; then
         echo "[ERROR] Codex CLI 安装失败（退出码 $install_status）。"

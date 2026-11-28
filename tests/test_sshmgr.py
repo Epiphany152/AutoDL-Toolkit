@@ -185,6 +185,7 @@ class RemoteScriptTests(unittest.TestCase):
         for marker in ("CODEX_PROGRESS", "codex-progress-bin", "__REAL_CURL__",
                        "trap cleanup EXIT", "command -v curl"):
             self.assertIn(marker, script)
+        self.assertNotIn("已等待", script)
 
     def test_initialize_remote_parses_download_progress(self):
         instance = store.new_instance("root", "connect.example.com", 23456, "test")

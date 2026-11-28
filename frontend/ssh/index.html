@@ -45,7 +45,14 @@
             <h2 id="instancesTitle"><svg class="card-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3.5" y="4.5" width="17" height="6" rx="2"/><rect x="3.5" y="13.5" width="17" height="6" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>已保存实例</h2>
             <span class="count-badge" id="instanceCount" aria-label="实例数量">0</span>
           </div>
-          <button type="button" id="refresh">刷新 <span class="refresh-icon" aria-hidden="true">↻</span></button>
+          <div class="instance-toolbar">
+            <label for="terminalShell">终端类型</label>
+            <select id="terminalShell">
+              <option value="powershell">PowerShell</option>
+              <option value="cmd">CMD</option>
+            </select>
+            <button type="button" id="refresh">刷新 <span class="refresh-icon" aria-hidden="true">↻</span></button>
+          </div>
         </div>
         <ul id="instances" class="instances"></ul>
         <p id="empty" class="empty" hidden>还没有保存的实例。请先在「新实例 / 克隆实例」中填写 SSH 登录指令。</p>
