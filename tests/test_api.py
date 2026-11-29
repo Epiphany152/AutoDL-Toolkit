@@ -130,6 +130,28 @@ class ApiTests(TempPaths):
                                     {"mode": "new", "command": "ssh root@a.example.com", "name": ""})
         self.assertEqual(status, 403)
 
+    def test_instance_order_newest_first_and_relative_moves_persist(self):
+        def names():
+            rows = self.request("GET", "/api/ssh/instances")[2]["instances"]
+            return [row["name"] for row in rows]
+
+        a = self.seed("A", "a.example.com")
+        b = self.seed("B", "b.example.com")
+        self.seed("C", "c.example.com")
+        self.assertEqual(names(), ["C", "B", "A"])
+        path = "/api/ssh/instances/move"
+        move = {"instance_id": store.instance_id(a), "anchor_id": store.instance_id(b), "placement": "before"}
+        self.assertEqual(self.request("POST", path, move)[0], 403)
+        self.assertEqual(self.request("POST", path, move, PANEL)[0], 200)
+        self.assertEqual(names(), ["C", "A", "B"])
+        self.seed("D", "d.example.com")
+        self.seed("A", "changed.example.com")
+        self.assertEqual(names(), ["D", "C", "A", "B"])
+        self.assertEqual(self.request("POST", path, move, PANEL)[0], 409)  # old A is no longer current
+        move.update(instance_id=store.instance_id(store.find_instance("c.example.com", 1000)), placement="after")
+        self.assertEqual(self.request("POST", path, move, PANEL)[0], 200)
+        self.assertEqual(names(), ["D", "A", "B", "C"])
+
     def test_terminal_uses_clicked_record_even_with_duplicate_addresses_and_another_alias(self):
         self.seed("First")
         second = self.seed("Second", "b.example.com", 2000)

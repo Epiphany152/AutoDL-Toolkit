@@ -92,7 +92,7 @@ SSH.infoRows = rows => {
 
 SSH.setBusy = busy => {
   SSH.busy = busy;
-  $("startInit").disabled = busy;
+  updateInitAction();
   $("stopOrphans").disabled = busy;
   document.querySelectorAll("#instances button:is([data-act=connect], [data-act=auth], [data-act=stop], [data-act=delete])")
     .forEach(button => { button.disabled = busy; });
@@ -117,6 +117,21 @@ const terminalStatus = new Map();
 let lastListSignature = "";
 let listRequest = 0;
 let infoScrollFrame = 0;
+const instanceSort = setupInstanceSorting($("instances"), async (row, anchor, placement) => {
+  try {
+    const {order} = await SSH.api("/api/ssh/instances/move", {
+      instance_id: row.dataset.terminalId, anchor_id: anchor.dataset.terminalId, placement
+    });
+    const ranks = new Map(order.map((id, index) => [id, index]));
+    SSH.instances.sort((a, b) => (ranks.get(a.terminal_id) ?? -1) - (ranks.get(b.terminal_id) ?? -1));
+    SSH.feedback("listFeedback", "");
+  } catch (error) {
+    lastListSignature = "";
+    SSH.feedback("listFeedback", error.message, true);
+  }
+  // 新请求同时作废排序前尚未返回的列表快照。
+  SSH.loadInstances();
+}, () => syncInstances());
 
 function followInfoExpansion(panelId) {
   // 轮询可能替换列表节点，每帧按同一实例的面板 ID 定位。
@@ -180,14 +195,19 @@ function renderInstances() {
   $("empty").hidden = SSH.instances.length > 0;
   $("instanceCount").textContent = String(SSH.instances.length);
   $("instanceCount").setAttribute("aria-label", `实例数量 ${SSH.instances.length}`);
-  for (const [index, item] of SSH.instances.entries()) {
+  for (const item of SSH.instances) {
     const row = element("li", "instance");
-    row.dataset.index = index;
     row.dataset.terminalId = item.terminal_id;
     const head = element("div", "instance-head");
     const address = element("span", "mono instance-address");
     address.append(copyButton("主机名", `${item.user}@${item.host}`), ":", copyButton("SSH 端口", String(item.port)));
     head.append(element("strong", "", item.name || item.host), address);
+    const grip = element("button", "sort-grip");
+    grip.type = "button";
+    grip.hidden = SSH.instances.length < 2;
+    grip.title = "拖动排序，也可按 ↑ 或 ↓ 移动";
+    grip.setAttribute("aria-label", `调整 ${item.name || item.host} 的顺序，上下方向键移动`);
+    head.append(grip);
     const tags = element("div", "tags"), tunnel = item.tunnel || {};
     if (tunnel.running === null || tunnel.running === undefined) tags.append(element("span", "tag unknown", "隧道进程状态未知"));
     else {
@@ -248,6 +268,7 @@ function renderOrphans() {
 }
 
 function syncInstances() {
+  if (instanceSort.active) return;
   // 轮询在数据没有变化时不要重建列表，避免丢失展开动画、滚动位置和焦点。
   const signature = JSON.stringify([SSH.instances, SSH.orphans, SSH.busy, SSH.meta?.alias]);
   if (signature !== lastListSignature) {
@@ -308,7 +329,7 @@ $("environmentPanel").addEventListener("beforetoggle", event => {
 $("instances").addEventListener("click", async event => {
   const button = event.target.closest("button[data-act]");
   if (!button) return;
-  const row = button.closest("li"), item = SSH.instances[Number(row.dataset.index)];
+  const row = button.closest("li"), item = SSH.instances.find(record => record.terminal_id === row.dataset.terminalId);
   if (!item) return;
   const target = {host: item.host, port: item.port, name: item.name}, act = button.dataset.act;
   if (act === "info") {
@@ -343,22 +364,42 @@ $("instances").addEventListener("click", async event => {
   finally { button.disabled = SSH.busy; }
 });
 
-const HINTS = {
-  new: "首次连接需输入实例 SSH 密码部署公钥，随后建立隧道、配置代理并检查 Codex。",
-  clone: "用于克隆实例或地址、端口变更。保留系统盘时会复用已有公钥、Codex 和登录状态，缺项再补齐。"
+const INIT_MODES = {
+  new: {action: "初始化实例", running: "正在初始化", hint: "首次连接会检查公钥、建立隧道、配置代理并检查 Codex。"},
+  clone: {action: "更新克隆实例连接", running: "正在更新连接", hint: "用于克隆实例或地址、端口变更。保留系统盘时会复用已有公钥、Codex 和登录状态，缺项再补齐。"}
 };
 const selectedMode = () => document.querySelector('input[name="mode"]:checked').value;
-const updateHint = () => { $("modeHint").textContent = HINTS[selectedMode()]; };
+let submittingInit = false;
+
+function updateInitAction() {
+  const job = SSH.activeJob?.();
+  const mode = INIT_MODES[job?.kind];
+  let label = INIT_MODES[selectedMode()].action;
+  if (submittingInit) label = "正在提交…";
+  else if (mode) label = job.state === "waiting" ? "等待操作" : mode.running;
+  const button = $("startInit");
+  button.disabled = submittingInit || SSH.busy || Boolean(job);
+  button.setAttribute("aria-busy", String(submittingInit || Boolean(mode && job.state === "running")));
+  if ($("initActionLabel").textContent !== label) $("initActionLabel").textContent = label;
+}
+
+function updateInitMode() {
+  $("modeHint").textContent = INIT_MODES[selectedMode()].hint;
+  updateInitAction();
+}
 $("initForm").addEventListener("change", event => {
-  if (event.target.matches('input[name="mode"]')) resizeCard($("initCard"), updateHint);
+  if (event.target.matches('input[name="mode"]')) resizeCard($("initCard"), updateInitMode);
 });
-updateHint();
+updateInitMode();
 
 function mountAuthFields(id, allowAuto) {
   const container = $(id);
   container.append($("authFields").content.cloneNode(true));
   const choices = container.querySelector(".choice-list"), fields = container.querySelector(".api-fields");
-  if (!allowAuto) choices.querySelector('[value="auto"]').closest("label").remove();
+  if (!allowAuto) {
+    choices.querySelector('[value="auto"]').closest("label").remove();
+    choices.querySelector("legend").textContent = "选择认证方式";
+  }
   const mode = choices.form.elements.namedItem("authMode");
   const url = fields.querySelector('[name="baseUrl"]'), key = fields.querySelector("[data-api-key]");
   function select(value) {
@@ -379,13 +420,20 @@ const initAuth = mountAuthFields("initAuth", true), savedAuth = mountAuthFields(
 window.addEventListener("pagehide", () => { initAuth.key.value = savedAuth.key.value = ""; });
 let authTarget = null;
 
+function setAuthStatus(mode, message) {
+  const status = $("authStatus");
+  status.dataset.mode = mode;
+  status.textContent = message;
+}
+
 async function openAuth(item) {
   const target = {instance_id: item.terminal_id};
   authTarget = target;
   $("savedAuthForm").reset();
   savedAuth.select("chatgpt");
-  $("authTarget").textContent = item.name + " · " + item.user + "@" + item.host + ":" + item.port;
-  $("authStatus").textContent = "正在读取远端认证状态…";
+  $("authInstanceName").textContent = item.name || item.host;
+  $("authEndpoint").textContent = `${item.user}@${item.host}:${item.port}`;
+  setAuthStatus("loading", "正在读取远端认证状态…");
   SSH.feedback("authFeedback", "");
   $("saveAuth").disabled = true;
   $("savedAuth").inert = true;
@@ -393,12 +441,12 @@ async function openAuth(item) {
   try {
     const state = await SSH.api("/api/ssh/instances/auth/status", target);
     if (authTarget !== target) return;
-    $("authStatus").textContent = "当前状态：" + state.label;
+    setAuthStatus(state.mode, state.label);
     savedAuth.select(["api_key", "missing_key", "openai_key"].includes(state.mode) ? "api_key" : "chatgpt");
     savedAuth.url.value = state.base_url || "";
     $("saveAuth").disabled = false;
   } catch (error) {
-    if (authTarget === target) $("authStatus").textContent = error.message;
+    if (authTarget === target) setAuthStatus("error", error.message);
   } finally {
     if (authTarget === target) $("savedAuth").inert = false;
   }
@@ -423,14 +471,19 @@ $("savedAuthForm").addEventListener("submit", async event => {
 
 $("initForm").addEventListener("submit", async event => {
   event.preventDefault();
+  if ($("startInit").disabled) return;
+  submittingInit = true;
+  updateInitAction();
   SSH.feedback("initFeedback", "");
-  $("startInit").disabled = true;
   try {
     const body = {mode: selectedMode(), command: $("command").value.trim(), name: $("instanceName").value.trim(), auth: initAuth.takeValue()};
     const result = await SSH.api("/api/ssh/jobs/init", body);
     SSH.showJob(result.job);
   } catch (error) { SSH.feedback("initFeedback", error.message, true); }
-  finally { $("startInit").disabled = SSH.busy; }
+  finally {
+    submittingInit = false;
+    updateInitAction();
+  }
 });
 
 let deleting = null;

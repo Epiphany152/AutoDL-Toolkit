@@ -19,7 +19,7 @@ from .config import SESSION_LOG, Failure, Reporter
 from .jobs import JOBS
 from .proc import tools
 from .sshconfig import points_to, remove_alias_for
-from .store import find_instance, load_instances, parse_ssh_command, remove_instance
+from .store import find_instance, in_display_order, instance_id, load_instances, move_instance, parse_ssh_command, remove_instance
 from .tunnel import list_orphans, stop_orphans, stop_tunnel, tunnel_status
 
 SERVICE = "autodl-toolkit"
@@ -80,6 +80,11 @@ class AuthRequest(InstanceId):
     auth: AuthChoice
 
 
+class MoveRequest(InstanceId):
+    anchor_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    placement: Literal["before", "after"]
+
+
 class TerminalRequest(InstanceId):
     shell: Literal["powershell", "cmd"] = "powershell"
 
@@ -127,12 +132,12 @@ def instances():
     except Failure as error:
         _fail(500, str(error))
     rows = []
-    for item in items:
+    for item in in_display_order(items):
         try:
             alias = points_to(item)
         except OSError:
             alias = False
-        rows.append({"terminal_id": terminal.instance_id(item),
+        rows.append({"terminal_id": instance_id(item),
                      "name": item.name, "user": item.user, "host": item.host, "port": int(item.port),
                      "proxy_port": int(item.proxy_port), "work_dir": item.work_dir,
                      "updated_at": item.updated_at,
@@ -143,6 +148,14 @@ def instances():
     except OSError:
         orphans = []
     return {"instances": rows, "busy": JOBS.busy, "orphans": orphans}
+
+
+@router.post("/instances/move")
+def move(request: MoveRequest):
+    order = move_instance(request.instance_id, request.anchor_id, request.placement)
+    if order is None:
+        _fail(409, "实例记录已变更，请刷新后重新排序。")
+    return {"order": order}
 
 
 @router.post("/jobs/init")
@@ -170,9 +183,9 @@ def start_connect(request: Target):
     return {"job": job.snapshot()}
 
 
-def saved_instance(instance_id):
+def saved_instance(record_id):
     for instance in load_instances():
-        if terminal.instance_id(instance) == instance_id:
+        if instance_id(instance) == record_id:
             return instance
     _fail(404, "实例记录已变更或删除，请刷新列表。")
 

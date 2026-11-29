@@ -1,15 +1,18 @@
 """实例记录（instances.json）与 Windows SSH config 别名，格式与 PowerShell 版兼容。"""
+import hashlib
 import json
 import os
 import re
 from dataclasses import dataclass
 from datetime import datetime
+from threading import Lock
 
 from . import config as cfg
 from .config import Failure
 
 _USER = re.compile(r"[A-Za-z0-9._-]+")
 _HOST = re.compile(r"[A-Za-z0-9.-]+")
+_instances_lock = Lock()
 
 
 @dataclass
@@ -21,6 +24,7 @@ class Instance:
     proxy_port: int = cfg.PROXY_PORT
     work_dir: str = cfg.WORK_DIR
     updated_at: str = ""
+    display_order: int | None = None
 
     @property
     def target(self):
@@ -50,11 +54,43 @@ class Instance:
                    host=str(record.get("Host") or ""), port=int(record.get("Port") or 22),
                    proxy_port=int(record.get("ProxyPort") or cfg.PROXY_PORT),
                    work_dir=str(record.get("WorkDir") or cfg.WORK_DIR),
-                   updated_at=str(record.get("UpdatedAt") or ""))
+                   updated_at=str(record.get("UpdatedAt") or ""),
+                   display_order=record.get("DisplayOrder") if isinstance(record.get("DisplayOrder"), int) else None)
 
     def to_record(self):
-        return {"Name": self.name, "User": self.user, "Host": self.host, "Port": int(self.port),
-                "ProxyPort": int(self.proxy_port), "WorkDir": self.work_dir, "UpdatedAt": self.updated_at}
+        record = {"Name": self.name, "User": self.user, "Host": self.host, "Port": int(self.port),
+                  "ProxyPort": int(self.proxy_port), "WorkDir": self.work_dir, "UpdatedAt": self.updated_at}
+        if self.display_order is not None:
+            record["DisplayOrder"] = self.display_order
+        return record
+
+
+def instance_id(instance):
+    # 旧记录没有 ID。名称区分同地址记录，用户名或地址变更会让旧卡片失效。
+    identity = [instance.name, instance.user, instance.host, int(instance.port)]
+    return hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()
+
+
+def in_display_order(items):
+    # 新记录追加在文件末尾，展示在手动排过序的实例之前。
+    return sorted(reversed(items), key=lambda item: (item.display_order is not None, item.display_order or 0))
+
+
+def move_instance(moved_id, anchor_id, placement):
+    with _instances_lock:
+        items = load_instances()
+        ordered = in_display_order(items)
+        order = [instance_id(item) for item in ordered]
+        if moved_id == anchor_id or order.count(moved_id) != 1 or order.count(anchor_id) != 1:
+            return None
+        order.remove(moved_id)
+        index = order.index(anchor_id) + (1 if placement == "after" else 0)
+        order.insert(index, moved_id)
+        ranks = {record_id: rank for rank, record_id in enumerate(order)}
+        for item in items:
+            item.display_order = ranks[instance_id(item)]
+        _write_instances(items)
+        return order
 
 
 def parse_ssh_command(text):
@@ -114,14 +150,16 @@ def _write_instances(items):
 
 def save_instance(instance, reporter):
     """按名称或 主机+端口 覆盖已有记录，否则追加（与 Save-Instance 相同）。"""
-    items = load_instances()
-    for index, item in enumerate(items):
-        if item.name.casefold() == instance.name.casefold() or item.same_address(instance.host, instance.port):
-            items[index] = instance
-            break
-    else:
-        items.append(instance)
-    _write_instances(items)
+    with _instances_lock:
+        items = load_instances()
+        for index, item in enumerate(items):
+            if item.name.casefold() == instance.name.casefold() or item.same_address(instance.host, instance.port):
+                instance.display_order = item.display_order
+                items[index] = instance
+                break
+        else:
+            items.append(instance)
+        _write_instances(items)
     reporter.log_only(f"Saved instance: {instance.name} {instance.target}:{instance.port}")
 
 
@@ -139,10 +177,11 @@ def find_instance(host, port, name=None):
 
 
 def remove_instance(host, port, name=None):
-    items = load_instances()
-    index = _locate(items, host, port, name)
-    if index is None:
-        return None
-    removed = items.pop(index)
-    _write_instances(items)
-    return removed
+    with _instances_lock:
+        items = load_instances()
+        index = _locate(items, host, port, name)
+        if index is None:
+            return None
+        removed = items.pop(index)
+        _write_instances(items)
+        return removed
