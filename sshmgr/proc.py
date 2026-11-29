@@ -6,7 +6,6 @@ import subprocess
 import threading
 import time
 
-from . import config as cfg
 from .config import Cancelled, Failure
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -98,7 +97,7 @@ def ssh_args(instance, batch=True, tty=False, *, accept_new=True):
     """与 PowerShell 版 Get-SshCommonArgs 相同的 ssh 参数。"""
     return [
         "-p", str(instance.port),
-        "-i", str(cfg.KEY_PATH),
+        "-i", str(instance.identity_path),
         "-o", "IdentitiesOnly=yes",
         "-o", "StrictHostKeyChecking=accept-new" if accept_new else "StrictHostKeyChecking=yes",
         "-o", "ConnectTimeout=15",

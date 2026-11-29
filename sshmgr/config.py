@@ -1,7 +1,6 @@
 """常量、路径、错误类型与消息输出。
 
-路径与 AutoDL Manager v1.1.2（PowerShell 版）完全一致，两个版本共用同一份
-实例记录、隧道 PID 文件、日志目录和本地 SSH 密钥。
+保留旧版 AutoDL Manager 的专用密钥路径，供缺少密钥选择字段的实例继续使用。
 其他模块通过 ``config.X`` 在调用时读取这些路径，测试可以直接替换模块属性。
 """
 import os
@@ -12,7 +11,6 @@ from pathlib import Path
 import app_paths
 
 PROXY_PORT = 7897
-WORK_DIR = "/root/autodl-tmp/graduation-design"
 ALIAS = "autodl-current"
 
 _HOME = Path(os.environ.get("USERPROFILE") or Path.home())

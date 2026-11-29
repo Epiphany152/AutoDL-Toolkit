@@ -46,8 +46,14 @@ function resizeCard(card, update) {
   }
 }
 
+const SAVED_FEEDBACK_MS = 3000;
+let listFeedbackTimer;
 SSH.feedback = (id, text, error = false) => {
   const node = $(id);
+  if (id === "listFeedback") {
+    clearTimeout(listFeedbackTimer);
+    if (text) listFeedbackTimer = setTimeout(() => SSH.feedback(id, ""), SAVED_FEEDBACK_MS);
+  }
   resizeCard(node.closest("#savedCard, #initCard"), () => {
     node.textContent = text || "";
     node.classList.toggle("error", Boolean(error));
@@ -71,7 +77,7 @@ function copyButton(label, value, className = "copy-value") {
     }
     feedback.classList.add("visible");
     clearTimeout(copyFeedbackTimer);
-    copyFeedbackTimer = setTimeout(() => feedback.classList.remove("visible"), 1800);
+    copyFeedbackTimer = setTimeout(() => feedback.classList.remove("visible"), SAVED_FEEDBACK_MS);
   });
   return button;
 }
@@ -116,6 +122,7 @@ const expanded = new Set();
 const terminalStatus = new Map();
 let lastListSignature = "";
 let listRequest = 0;
+let lastListError = "";
 let infoScrollFrame = 0;
 const instanceSort = setupInstanceSorting($("instances"), async (row, anchor, placement) => {
   try {
@@ -150,21 +157,32 @@ function renderTerminalStatus(row) {
     feedback.textContent = state?.message || "";
     feedback.classList.toggle("error", Boolean(state?.error));
   });
-  row.querySelector('[data-act="terminal"]').disabled = Boolean(state?.pending);
+  const button = row.querySelector('[data-act="terminal"]');
+  button.disabled = Boolean(state?.pending);
+  button.setAttribute("aria-busy", String(button.disabled));
 }
 
 // 轮询可能重建或重排列表，每次都按实例 ID 更新当前卡片。
 function refreshTerminalStatus(id) {
   const row = $("instances").querySelector(`li[data-terminal-id="${CSS.escape(id)}"]`);
   if (row) renderTerminalStatus(row);
-  else terminalStatus.delete(id);
+}
+
+function showTerminalStatus(id, status) {
+  terminalStatus.set(id, status);
+  refreshTerminalStatus(id);
+  setTimeout(() => {
+    if (terminalStatus.get(id) !== status) return;
+    if (status.pending) status.message = ""; // 探测尚未结束时，按钮继续禁用。
+    else terminalStatus.delete(id);
+    refreshTerminalStatus(id);
+  }, SAVED_FEEDBACK_MS);
 }
 
 async function openInstanceTerminal(row) {
   const id = row.dataset.terminalId;
   if (terminalStatus.get(id)?.pending) return;
-  terminalStatus.set(id, {pending: true, message: "正在检查实例的 SSH 连接…"});
-  renderTerminalStatus(row);
+  showTerminalStatus(id, {pending: true, message: "正在检查实例的 SSH 连接…"});
   let feedback;
   try {
     const shell = $("terminalShell").querySelector("input:checked").value;
@@ -175,13 +193,7 @@ async function openInstanceTerminal(row) {
   } catch (error) {
     feedback = {message: error.message, error: true};
   }
-  terminalStatus.set(id, feedback);
-  refreshTerminalStatus(id);
-  setTimeout(() => {
-    if (terminalStatus.get(id) !== feedback) return;
-    terminalStatus.delete(id);
-    refreshTerminalStatus(id);
-  }, feedback.error ? 6000 : 3000);
+  showTerminalStatus(id, feedback);
 }
 
 function renderInstances() {
@@ -222,8 +234,8 @@ function renderInstances() {
     actions.append(actionButton("连接", "connect", "primary"), actionButton("终端", "terminal"), actionButton("Codex 认证", "auth"), actionButton("连接信息", "info"),
       actionButton("停止隧道", "stop"), actionButton("删除…", "delete", "quiet-danger"));
     const info = SSH.infoRows([["主机名", `${item.user}@${item.host}`], ["SSH 端口", String(item.port)],
-      ["代理端口", `127.0.0.1:${item.proxy_port}`], ["身份文件", SSH.meta ? SSH.meta.key_path : "—"],
-      ["远程目录", item.work_dir],
+      ["代理端口", `127.0.0.1:${item.proxy_port}`], ["身份文件", item.identity_file || SSH.meta?.key_path || "—"],
+      ...(item.work_dir ? [["远程目录", item.work_dir]] : []),
       ["SSH 别名", item.alias ? `${alias}（当前指向此实例）` : `${alias} 未指向此实例`]]);
     info.classList.add("instance-info");
     const panel = element("div", "ssh-disclosure");
@@ -285,12 +297,17 @@ SSH.loadInstances = async (manual = false) => {
   try {
     const data = await SSH.api("/api/ssh/instances");
     if (request !== listRequest) return;
+    lastListError = "";
     SSH.instances = data.instances || [];
     SSH.orphans = data.orphans || [];
     SSH.setBusy(Boolean(data.busy));
     syncInstances();
   } catch (error) {
-    if (request === listRequest) SSH.feedback("listFeedback", error.message, true);
+    if (request === listRequest) {
+      // 连续的后台轮询失败只提示一次；手动刷新时仍反馈本次结果。
+      if (manual || error.message !== lastListError) SSH.feedback("listFeedback", error.message, true);
+      lastListError = error.message;
+    }
   }
   finally {
     if (request === listRequest) $("refresh").classList.remove("is-loading");
@@ -303,12 +320,13 @@ async function loadMeta() {
   try {
     const meta = SSH.meta = await SSH.api("/api/ssh/meta");
     const rows = [
-      ["密钥路径", meta.key_path],
+      ["默认密钥路径", meta.key_path],
       ["Clash 默认", `127.0.0.1:${meta.proxy_port}`],
       ["配置目录", meta.app_root],
       ["日志目录", meta.log_dir || "logs"]
     ].map(([label, value]) => {
       const button = copyButton(label, value, "environment-row");
+      button.title = `${value} · 点击复制`;
       button.replaceChildren(element("span", "", label), element("code", "", value));
       return button;
     });
@@ -322,8 +340,88 @@ async function loadMeta() {
     SSH.feedback("listFeedback", error.message, true);
   }
 }
+let loadingKeys = false, savedKeyName = "", keyToDelete = "";
+
+function renderKeys(data) {
+  savedKeyName = data.selected;
+  const rows = data.keys.map(name => {
+    const row = element("div", "key-option"), label = element("label");
+    const radio = element("input");
+    radio.type = "radio";
+    radio.name = "defaultSshKey";
+    radio.value = name;
+    radio.checked = name === data.selected;
+    label.title = name;
+    label.append(radio, element("span", "", name));
+    const remove = element("button", "quiet-danger", "删除");
+    remove.type = "button";
+    remove.dataset.remove = name;
+    remove.setAttribute("aria-label", `删除本地密钥 ${name}`);
+    row.append(label, remove);
+    return row;
+  });
+  $("sshKeySelect").replaceChildren(...rows);
+  $("keyPicker").disabled = !rows.length;
+  $("keyPickerName").textContent = !rows.length ? "尚无本地密钥" :
+    data.keys.includes(data.selected) ? data.selected : "请选择可用密钥";
+}
+
+function closeKeyPrompt() {
+  keyToDelete = "";
+  $("keyDeletePrompt").hidden = true;
+}
+
+async function updateKeys(action = "", name) {
+  if (loadingKeys) return;
+  loadingKeys = true;
+  const status = $("keyFeedback");
+  $("keyControls").disabled = true;
+  closeKeyPrompt();
+  try {
+    const body = action ? (name ? {name} : {}) : undefined;
+    const data = await SSH.api("/api/ssh/keys" + (action ? "/" + action : ""), body);
+    renderKeys(data);
+    if (action === "generate") $("keyName").value = "";
+    status.textContent = action === "generate" ? `已生成 ${data.selected} 并设为默认。` :
+      action === "delete" ? "已移入 Windows 回收站，可在那里还原。" :
+      action === "select" ? "默认密钥已更新。" : "新实例使用默认密钥。已有实例在原密钥失效时尝试使用它。";
+    if (action) await loadMeta();
+  } catch (error) {
+    for (const radio of $("sshKeySelect").querySelectorAll("input")) radio.checked = radio.value === savedKeyName;
+    status.textContent = error.message;
+  } finally {
+    loadingKeys = false;
+    $("keyControls").disabled = false;
+    if (action === "select") $("keyPicker").focus({preventScroll: true});
+  }
+}
+$("sshKeySelect").addEventListener("change", event => {
+  $("sshKeySelect").hidePopover();
+  updateKeys("select", event.target.value);
+});
+$("sshKeySelect").addEventListener("click", event => {
+  if (event.target.matches("input:checked") && event.target.value === savedKeyName) {
+    $("sshKeySelect").hidePopover();
+    $("keyPicker").focus();
+  }
+  const name = event.target.closest("button")?.dataset.remove;
+  if (!name) return;
+  $("sshKeySelect").hidePopover();
+  keyToDelete = name;
+  $("keyDeleteText").textContent = `将本机密钥「${name}」移入 Windows 回收站？使用此文件的其他工具也会受到影响。`;
+  $("keyDeletePrompt").hidden = false;
+  $("cancelKeyDelete").focus();
+});
+$("cancelKeyDelete").addEventListener("click", closeKeyPrompt);
+$("confirmKeyDelete").addEventListener("click", () => { if (keyToDelete) updateKeys("delete", keyToDelete); });
+$("keyForm").addEventListener("submit", event => {
+  event.preventDefault();
+  updateKeys("generate", $("keyName").value.trim());
+});
 $("environmentPanel").addEventListener("beforetoggle", event => {
-  if (event.newState === "open" && $("metaInfo").dataset.error) loadMeta();
+  if (event.newState !== "open") return;
+  if ($("metaInfo").dataset.error) loadMeta();
+  updateKeys();
 });
 
 $("instances").addEventListener("click", async event => {
@@ -426,6 +524,20 @@ function setAuthStatus(mode, message) {
   status.textContent = message;
 }
 
+function updateAuthActions() {
+  const usingChatgpt = $("authStatus").dataset.mode === "chatgpt" &&
+    $("savedAuthForm").elements.authMode.value === "chatgpt";
+  const ready = authTarget && !$("savedAuth").inert;
+  const apply = $("saveAuth"), reauth = $("reauthChatgpt");
+  apply.textContent = usingChatgpt ? "已在使用" : "应用到此实例";
+  apply.disabled = !ready || usingChatgpt;
+  apply.classList.toggle("primary", !usingChatgpt);
+  reauth.hidden = !usingChatgpt;
+  reauth.disabled = !ready || !usingChatgpt;
+}
+
+$("savedAuth").addEventListener("change", updateAuthActions);
+
 async function openAuth(item) {
   const target = {instance_id: item.terminal_id};
   authTarget = target;
@@ -435,8 +547,8 @@ async function openAuth(item) {
   $("authEndpoint").textContent = `${item.user}@${item.host}:${item.port}`;
   setAuthStatus("loading", "正在读取远端认证状态…");
   SSH.feedback("authFeedback", "");
-  $("saveAuth").disabled = true;
   $("savedAuth").inert = true;
+  updateAuthActions();
   $("authDialog").showModal();
   try {
     const state = await SSH.api("/api/ssh/instances/auth/status", target);
@@ -444,29 +556,38 @@ async function openAuth(item) {
     setAuthStatus(state.mode, state.label);
     savedAuth.select(["api_key", "missing_key", "openai_key"].includes(state.mode) ? "api_key" : "chatgpt");
     savedAuth.url.value = state.base_url || "";
-    $("saveAuth").disabled = false;
+    $("savedAuth").inert = false;
   } catch (error) {
     if (authTarget === target) setAuthStatus("error", error.message);
   } finally {
-    if (authTarget === target) $("savedAuth").inert = false;
+    if (authTarget === target) updateAuthActions();
   }
 }
 $("closeAuth").addEventListener("click", () => $("authDialog").close());
 $("authDialog").addEventListener("close", () => { authTarget = null; savedAuth.key.value = ""; });
-$("savedAuthForm").addEventListener("submit", async event => {
-  event.preventDefault();
+async function submitSavedAuth(reauthenticate) {
   const target = authTarget;
-  if (!target || $("saveAuth").disabled) return;
-  $("saveAuth").disabled = true;
+  const button = reauthenticate ? $("reauthChatgpt") : $("saveAuth");
+  if (!target || button.disabled) return;
+  $("savedAuth").inert = true;
+  updateAuthActions();
   try {
-    const result = await SSH.api("/api/ssh/jobs/auth", {...target, auth: savedAuth.takeValue()});
+    const result = await SSH.api("/api/ssh/jobs/auth", {...target, auth: savedAuth.takeValue(), reauthenticate});
     if (authTarget === target) $("authDialog").close();
     SSH.showJob(result.job);
   } catch (error) {
     if (authTarget === target) SSH.feedback("authFeedback", error.message, true);
   } finally {
-    if (authTarget === target) $("saveAuth").disabled = false;
+    if (authTarget === target) {
+      $("savedAuth").inert = false;
+      updateAuthActions();
+    }
   }
+}
+$("reauthChatgpt").addEventListener("click", () => submitSavedAuth(true));
+$("savedAuthForm").addEventListener("submit", event => {
+  event.preventDefault();
+  submitSavedAuth(false);
 });
 
 $("initForm").addEventListener("submit", async event => {
@@ -492,9 +613,16 @@ function openDelete(item) {
   deleting = item;
   $("deleteTarget").textContent = `${item.name}　${item.user}@${item.host}:${item.port}`;
   $("deleteForm").reset();
+  $("deleteRemoteOption").hidden = true;
+  $("revokeKey").disabled = true;
   $("deleteDialog").returnValue = "";
   $("deleteDialog").showModal();
 }
+
+$("deleteForm").addEventListener("change", () => {
+  const full = $("deleteForm").elements.deleteMode.value === "3";
+  $("deleteRemoteOption").hidden = $("revokeKey").disabled = !full;
+});
 
 $("deleteDialog").addEventListener("close", async () => {
   const item = deleting;
@@ -502,7 +630,10 @@ $("deleteDialog").addEventListener("close", async () => {
   if ($("deleteDialog").returnValue !== "confirm" || !item) return;
   const mode = Number(new FormData($("deleteForm")).get("deleteMode"));
   try {
-    const data = await SSH.api("/api/ssh/instances/delete", {host: item.host, port: item.port, name: item.name, mode});
+    const revoke = mode === 3 && $("revokeKey").checked;
+    if (revoke) SSH.feedback("listFeedback", "正在连接服务器并撤销此实例的公钥…");
+    const data = await SSH.api("/api/ssh/instances/delete", {host: item.host, port: item.port, name: item.name,
+      mode, instance_id: item.terminal_id, revoke_key: revoke});
     SSH.feedback("listFeedback", SSH.messagesText(data.messages));
   } catch (error) { SSH.feedback("listFeedback", error.message, true); }
   await SSH.loadInstances();

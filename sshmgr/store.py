@@ -9,6 +9,7 @@ from threading import Lock
 
 from . import config as cfg
 from .config import Failure
+from .identity import key_path
 
 _USER = re.compile(r"[A-Za-z0-9._-]+")
 _HOST = re.compile(r"[A-Za-z0-9.-]+")
@@ -22,9 +23,15 @@ class Instance:
     host: str
     port: int
     proxy_port: int = cfg.PROXY_PORT
-    work_dir: str = cfg.WORK_DIR
+    work_dir: str = ""
     updated_at: str = ""
     display_order: int | None = None
+    key_name: str = ""
+    public_key: str = ""
+
+    @property
+    def identity_path(self):
+        return key_path(self.key_name) if self.key_name else cfg.KEY_PATH
 
     @property
     def target(self):
@@ -44,7 +51,7 @@ class Instance:
         if not 1 <= int(self.proxy_port) <= 65535:
             raise Failure("代理端口不合法。")
         work_dir = str(self.work_dir or "").strip()
-        if not work_dir.startswith("/") or "\n" in work_dir or "\r" in work_dir:
+        if work_dir and (not work_dir.startswith("/") or "\n" in work_dir or "\r" in work_dir):
             raise Failure("远程工作目录必须是不含换行的绝对路径。")
         return self
 
@@ -53,7 +60,9 @@ class Instance:
         return cls(name=str(record.get("Name") or ""), user=str(record.get("User") or ""),
                    host=str(record.get("Host") or ""), port=int(record.get("Port") or 22),
                    proxy_port=int(record.get("ProxyPort") or cfg.PROXY_PORT),
-                   work_dir=str(record.get("WorkDir") or cfg.WORK_DIR),
+                   work_dir=str(record.get("WorkDir") or ""),
+                   key_name=str(record.get("IdentityFileName") or ""),
+                   public_key=str(record.get("PublicKey") or ""),
                    updated_at=str(record.get("UpdatedAt") or ""),
                    display_order=record.get("DisplayOrder") if isinstance(record.get("DisplayOrder"), int) else None)
 
@@ -62,6 +71,10 @@ class Instance:
                   "ProxyPort": int(self.proxy_port), "WorkDir": self.work_dir, "UpdatedAt": self.updated_at}
         if self.display_order is not None:
             record["DisplayOrder"] = self.display_order
+        if self.key_name:
+            record["IdentityFileName"] = self.key_name
+        if self.public_key:
+            record["PublicKey"] = self.public_key
         return record
 
 
@@ -148,15 +161,27 @@ def _write_instances(items):
     os.replace(temp, cfg.INSTANCES_FILE)
 
 
+def previous_record(items, instance):
+    named = [item for item in items if item.name.casefold() == instance.name.casefold()]
+    return next((item for item in named if item.same_address(instance.host, instance.port)), None) or (
+        named[0] if named else next((item for item in items if item.same_address(instance.host, instance.port)), None))
+
+
+def shares_authorization(instance, public):
+    return any(other.user == instance.user and other.same_address(instance.host, instance.port)
+               and instance_id(other) != instance_id(instance)
+               and (other.public_key == public or other.identity_path == instance.identity_path)
+               for other in load_instances())
+
+
 def save_instance(instance, reporter):
     """按名称或 主机+端口 覆盖已有记录，否则追加（与 Save-Instance 相同）。"""
     with _instances_lock:
         items = load_instances()
-        for index, item in enumerate(items):
-            if item.name.casefold() == instance.name.casefold() or item.same_address(instance.host, instance.port):
-                instance.display_order = item.display_order
-                items[index] = instance
-                break
+        previous = previous_record(items, instance)
+        if previous is not None:
+            instance.display_order = previous.display_order
+            items[items.index(previous)] = instance
         else:
             items.append(instance)
         _write_instances(items)

@@ -2,7 +2,6 @@
 import base64
 import codecs
 import re
-import shlex
 import time
 from pathlib import Path
 
@@ -18,10 +17,7 @@ DOWNLOAD_PROGRESS = re.compile(r"^CODEX_PROGRESS (\d+) (\d+)$")
 def remote_init_command(instance):
     script = REMOTE_INIT.read_text(encoding="utf-8").replace("\r\n", "\n")
     encoded = base64.b64encode(script.encode("utf-8")).decode("ascii")
-    # 每个实例可以有自己的代理端口和工作目录；通过环境变量传给脚本，
-    # 而不是让脚本始终使用默认值。
-    environment = (f"AUTODL_PROXY_PORT={int(instance.proxy_port)} "
-                   f"AUTODL_WORK_DIR={shlex.quote(str(instance.work_dir))} ")
+    environment = f"AUTODL_PROXY_PORT={int(instance.proxy_port)} "
     return f"printf '%s' '{encoded}' | base64 -d | {environment}bash"
 
 

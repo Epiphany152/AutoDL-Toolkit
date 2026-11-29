@@ -28,7 +28,7 @@ def update_alias(instance, reporter):
     """与 Update-LocalSshConfig 相同：删除旧管理块，在文件末尾写入指向当前实例的新块。"""
     reporter.step(f"更新 Windows SSH 配置别名 {cfg.ALIAS}")
     content = _BLOCK.sub("", _read())
-    identity = str(cfg.KEY_PATH).replace("\\", "/")
+    identity = str(instance.identity_path).replace("\\", "/")
     block = "\r\n".join([
         START_MARKER,
         f"Host {cfg.ALIAS}",
