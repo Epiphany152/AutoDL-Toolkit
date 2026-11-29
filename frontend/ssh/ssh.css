@@ -60,7 +60,7 @@
   anchor-name: --ssh-environment;
   gap: 9px;
 }
-.ssh-page #openEnvironment::after {
+.ssh-page #openEnvironment::after, .ssh-page #keyPicker::after {
   content: "";
   width: 6px;
   height: 6px;
@@ -69,14 +69,17 @@
   transform: translateY(-2px) rotate(45deg);
   transition: transform .18s var(--ssh-ease);
 }
-.ssh-page .toolbar:has(:popover-open) #openEnvironment::after { transform: translateY(1px) rotate(225deg); }
+.ssh-page .toolbar:has(:popover-open) #openEnvironment::after,
+.ssh-page #keyPicker:has(+ :popover-open)::after { transform: translateY(1px) rotate(225deg); }
 .ssh-page #environmentPanel {
   position: fixed;
   inset: 60px var(--gutter) auto auto;
   position-anchor: --ssh-environment;
   top: anchor(bottom);
   right: anchor(right);
-  width: min(460px, calc(100vw - 2 * var(--gutter)));
+  width: max-content;
+  min-width: min(19rem, calc(100vw - 2 * var(--gutter)));
+  max-width: min(32rem, calc(100vw - 2 * var(--gutter)));
   max-height: calc(100dvh - 80px);
   margin: 8px 0 0;
   padding: 6px;
@@ -94,9 +97,40 @@
   .ssh-page #environmentPanel:popover-open { opacity: 0; transform: translateY(-5px); }
 }
 .ssh-page #metaInfo { display: grid; gap: 2px; }
+.ssh-page .environment-keys { contain: inline-size; padding: 10px; margin-top: 4px; border-top: 1px solid var(--ssh-line); }
+.ssh-page .key-controls { display: flex; align-items: stretch; gap: 8px; margin-top: 10px; }
+.ssh-page .key-controls input { flex: 1; min-width: 0; min-height: 36px; margin: 0; }
+.ssh-page .key-controls button { flex: none; }
+.ssh-page #keyPicker { display: flex; justify-content: space-between; align-items: center; width: 100%; min-height: 38px; anchor-name: --ssh-key-picker; }
+.ssh-page #keyPickerName { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ssh-page #keyPicker::after { flex: none; margin-inline: 8px 3px; }
+.ssh-page #sshKeySelect {
+  position: fixed;
+  position-anchor: --ssh-key-picker;
+  inset: auto;
+  top: anchor(bottom);
+  left: anchor(left);
+  width: anchor-size(width);
+  max-height: 34vh;
+  overflow: auto;
+  margin: 4px 0 0;
+  padding: 5px;
+  border: 1px solid var(--ssh-line);
+  border-radius: 8px;
+  background: white;
+  box-shadow: 0 6px 18px rgb(20 49 38 / 12%);
+}
+.ssh-page #sshKeySelect:popover-open { display: grid; gap: 5px; }
+.ssh-page .key-option { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; }
+.ssh-page .key-option label span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ssh-page #keyDeletePrompt { padding: 8px 10px; margin-top: 8px; background: #fbf4f1; border-radius: 7px; }
+.ssh-page #keyDeletePrompt p { margin: 0 0 6px; overflow-wrap: anywhere; }
+.ssh-page #deleteRemoteOption { margin: 4px 0 12px 24px; }
+.ssh-page #revokeKey { width: auto; min-height: 0; accent-color: var(--ssh-green); }
+.ssh-page #keyFeedback:not(:empty) { margin-top: 6px; }
 .ssh-page .environment-row {
   display: grid;
-  grid-template-columns: 5.5em minmax(0, 1fr);
+  grid-template-columns: 6.5em minmax(0, 1fr);
   gap: 6px;
   align-items: baseline;
   padding: 9px 10px;
@@ -105,7 +139,8 @@
   text-align: left;
   cursor: copy;
 }
-.ssh-page .environment-row code { color: #30483e; font: 12px/1.5 Consolas, monospace; overflow-wrap: anywhere; }
+.ssh-page .environment-row span, .ssh-page .environment-row code { white-space: nowrap; }
+.ssh-page .environment-row code { overflow: hidden; text-overflow: ellipsis; color: #30483e; font: 12px/1.5 Consolas, monospace; }
 .ssh-page #copyFeedback {
   position: fixed;
   z-index: 5;
@@ -1007,8 +1042,24 @@
 .ssh-page .log .remote-ok span { color: #a5dfb4; }
 .ssh-page .log .remote-warn span { color: #f0ce83; }
 .ssh-page .log .remote-error span { color: #f0a394; }
-.ssh-page .log .lv-secret span { padding: 2px 6px; border-radius: 4px; color: #33280f; background: #f2dfa7; font-weight: 700; }
+.ssh-page .log .lv-secret > span { padding: 2px 6px; border-radius: 4px; color: #33280f; background: #f2dfa7; font-weight: 700; }
 .ssh-page .log .lv-secret a { color: #28493d; text-decoration: underline; }
+.ssh-page .log .device-code-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 0;
+  padding: 1px 5px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: copy;
+}
+.ssh-page .device-code-copy:is(:hover, :focus-visible) { background: rgb(90 65 10 / 10%); }
+.ssh-page .device-code-copy code { font: inherit; user-select: text; }
+.ssh-page .device-code-copy svg { width: 14px; height: 14px; }
+.ssh-page .device-code-status { margin-left: 6px; font: 12px/1.4 "Segoe UI", sans-serif; }
 .ssh-page .result-box {
   flex: 0 0 auto;
   padding: 10px 12px;
@@ -1105,7 +1156,7 @@
 .ssh-page #authStatus[data-mode="error"] { color: var(--danger); background: var(--danger-soft); }
 .ssh-page .auth-settings { padding: 18px 24px 20px; }
 .ssh-page #savedAuth legend { margin-bottom: 8px; color: var(--ssh-ink); font-size: 14px; }
-.ssh-page #savedAuth .choice-list label {
+.ssh-page #savedAuth .choice-list label, .ssh-page #keyControls .key-option label {
   width: 100%;
   min-height: 38px;
   padding: 7px 12px;
@@ -1114,8 +1165,8 @@
   font-size: 13px;
 }
 .ssh-page #savedAuth .choice-list label + label { margin-top: 6px; }
-.ssh-page #savedAuth .choice-list label:hover { border-color: #aabfb1; }
-.ssh-page #savedAuth .choice-list label:has(input:checked) {
+.ssh-page #savedAuth .choice-list label:hover, .ssh-page #keyControls .key-option label:hover { border-color: #aabfb1; }
+.ssh-page #savedAuth .choice-list label:has(input:checked), .ssh-page #keyControls .key-option label:has(input:checked) {
   border-color: #95bba3;
   background: #edf5ef;
   font-weight: 650;
@@ -1127,6 +1178,8 @@
   border-top: 1px solid #e2e7e3;
   background: #fafbf9;
 }
+.ssh-page #reauthChatgpt { margin-right: auto; }
+.ssh-page #saveAuth:disabled:not(.primary) { background: #eef0ef; border-color: #d9dfdb; color: #626c66; opacity: 1; }
 .ssh-page .danger { color: #fff; background: #9c5542; border-color: #9c5542; }
 .ssh-page .danger:hover:enabled { background: #854534; border-color: #854534; }
 .ssh-page .log-dialog { width: min(960px, calc(100vw - 32px)); max-width: none; }

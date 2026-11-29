@@ -130,6 +130,43 @@ class ApiTests(TempPaths):
                                     {"mode": "new", "command": "ssh root@a.example.com", "name": ""})
         self.assertEqual(status, 403)
 
+    def test_keys_select_and_generate_only_expose_names(self):
+        folder = config.KEY_PATH.parent
+        name = "我的 SSH key"
+        marker = b"-----BEGIN OPENSSH PRIVATE KEY-----\nfixture-private-material\n"
+        (folder / name).write_bytes(marker)
+        (folder / "known_hosts").write_text("ordinary SSH data")
+        (folder / "test.pub").write_text("ssh-ed25519 AAAA")
+        path = "/api/ssh/keys"
+        listing = self.request("GET", path)[2]
+        self.assertEqual(listing["keys"], [name])
+        self.assertNotIn("fixture-private-material", str(listing))
+        self.assertEqual(self.request("POST", path + "/generate", {})[0], 403)
+        for invalid in ("../outside", "C:/private", "test.pub", "known_hosts"):
+            self.assertEqual(self.request("POST", path + "/select", {"name": invalid}, PANEL)[0], 400)
+        with patch.object(api.identity, "require_tools", return_value={"ssh-keygen": "keygen"}), \
+             patch.object(api.identity, "run", return_value=(1, "", "sensitive diagnostic")):
+            status, _, error = self.request("POST", path + "/select", {"name": name}, PANEL)
+            self.assertEqual(status, 400)
+            self.assertNotIn("sensitive diagnostic", str(error))
+        def keygen(args):
+            if "-y" in args:
+                return 0, "ssh-ed25519 AAAA", ""
+            dest = Path(args[args.index("-f") + 1])
+            dest.write_bytes(marker)
+            dest.with_suffix(".pub").write_text("ssh-ed25519 AAAA")
+            return 0, "", ""
+        with patch.object(api.identity, "require_tools", return_value={"ssh-keygen": "keygen"}), \
+             patch.object(api.identity, "run", side_effect=keygen):
+            status, _, data = self.request("POST", path + "/select", {"name": name}, PANEL)
+            self.assertEqual((status, data["selected"]), (200, name))
+            first = self.request("POST", path + "/generate", {}, PANEL)[2]["selected"]
+            second = self.request("POST", path + "/generate", {}, PANEL)[2]["selected"]
+            self.assertNotEqual(first, second)
+            self.assertEqual(self.request("GET", path)[2]["selected"], second)
+            self.assertEqual((folder / name).read_bytes(), marker)
+            self.assertNotIn("fixture-private-material", (config.CONFIG_DIR / "ssh-identity.json").read_text())
+
     def test_instance_order_newest_first_and_relative_moves_persist(self):
         def names():
             rows = self.request("GET", "/api/ssh/instances")[2]["instances"]
@@ -213,6 +250,7 @@ class ApiTests(TempPaths):
                     break
                 time.sleep(0.01)
             self.assertEqual(change.call_args.args[1], first)
+            self.assertIs(change.call_args.args[-1], False)
             self.assertNotIn(key, json.dumps(data))
         for path, addr in [("/api/ssh/jobs/auth", target), ("/api/ssh/jobs/init", {"mode":"new","command":"ssh root@test"})]:
             for invalid in ({**choice, "unexpected": key}, {**choice, "base_url": "http://public.invalid"}):
@@ -221,6 +259,19 @@ class ApiTests(TempPaths):
                 self.assertNotIn(key, json.dumps(data))
         code, _, _ = self.request("POST", "/api/ssh/jobs/auth", {"instance_id":"0"*64,"auth":choice}, PANEL)
         self.assertEqual(code, 404)
+
+    def test_relogin_requires_explicit_chatgpt_request(self):
+        instance = self.seed()
+        target = {"instance_id": store.instance_id(instance), "reauthenticate": True}
+        path = "/api/ssh/jobs/auth"
+        with patch.object(JOBS, "start", wraps=JOBS.start) as start, patch.object(flows, "change_auth") as change:
+            for invalid in ({"mode": "auto"}, {"mode": "api_key", "base_url": "https://mock.invalid/v1", "api_key": "fixture"}):
+                self.assertEqual(self.request("POST", path, {**target, "auth": invalid}, PANEL)[0], 400)
+            body = {**target, "auth": {"mode": "chatgpt"}}
+            self.assertEqual(self.request("POST", path, {**body, "reauthenticate": "false"}, PANEL)[0], 422)
+            start.assert_not_called()
+            self.assertEqual(self.request("POST", path, body, PANEL)[0], 200)
+            self.assertEqual(start.call_args.args[2:], (change, instance, api.AuthChoice(mode="chatgpt"), True))
 
     def test_post_with_panel_header_and_same_origin_is_allowed(self):
         with patch.object(flows, "initialize", lambda job, *args: job.info("完成")):

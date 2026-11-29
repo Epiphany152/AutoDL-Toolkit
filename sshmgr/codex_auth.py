@@ -107,15 +107,22 @@ def status(state):
     return {"mode": mode, "label": LABELS[mode], "base_url": url}
 
 
-def configure(instance, job, choice, *, saved=False):
+def login_chatgpt(instance, job):
     from .codex import device_code_login
 
+    if not device_code_login(instance, job) or remote(instance, "inspect")["login"] != "chatgpt":
+        raise Failure("未完成 ChatGPT 授权，未切换服务商。")
+
+
+def configure(instance, job, choice, *, saved=False, reauthenticate=False):
     job.step("读取远端 Codex 认证配置")
     use_key = choice.mode == "api_key"
     credentials = {"base_url": choice.base_url, "key": choice.api_key.get_secret_value()} if use_key else {}
     state = remote(instance, "inspect", **credentials)
     active = status(state)
     job.info(active["label"])
+    if reauthenticate and (choice.mode != "chatgpt" or active["mode"] != "chatgpt"):
+        raise Failure("当前认证方式已变化，请重新打开 Codex 认证查看状态。")
     if choice.mode == "auto":
         if active["mode"] in ("missing_key", "unknown"):
             job.warn("请在实例卡片的「Codex 认证」中检查或更新设置。")
@@ -123,6 +130,15 @@ def configure(instance, job, choice, *, saved=False):
         if active["mode"] != "none" or not job.confirm("尚未登录 Codex。是否现在启动 ChatGPT 设备代码登录？"):
             return
     doc = document(state)
+    if not use_key and doc.get("openai_base_url") and doc["openai_base_url"].rstrip("/") != "https://api.openai.com/v1":
+        raise Failure("远端已为内置 OpenAI 服务商指定其他地址，请先检查 openai_base_url 再启用 ChatGPT。")
+    if choice.mode == "chatgpt" and active["mode"] == "chatgpt":
+        if reauthenticate:
+            login_chatgpt(instance, job)
+            job.ok("此实例的 ChatGPT 账号已重新登录。")
+        else:
+            job.ok("此实例已在使用 ChatGPT 账号。")
+        return
     home = PurePosixPath(state["home"])
     generation = uuid.uuid4().hex
     providers = doc.get("model_providers", {})
@@ -156,11 +172,8 @@ def configure(instance, job, choice, *, saved=False):
         doc.setdefault("model_providers", {})[PROVIDER] = provider
         doc["model_provider"] = PROVIDER
     else:
-        if doc.get("openai_base_url") and doc["openai_base_url"].rstrip("/") != "https://api.openai.com/v1":
-            raise Failure("远端已为内置 OpenAI 服务商指定其他地址，请先检查 openai_base_url 再启用 ChatGPT。")
         if saved or state["login"] != "chatgpt":
-            if not device_code_login(instance, job) or remote(instance, "inspect")["login"] != "chatgpt":
-                raise Failure("未完成 ChatGPT 授权，未切换服务商。")
+            login_chatgpt(instance, job)
         if doc.get("model_provider", "openai") == "openai" and not old_key:
             return
         doc["model_provider"] = "openai"

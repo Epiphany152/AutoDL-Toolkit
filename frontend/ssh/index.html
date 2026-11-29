@@ -26,6 +26,23 @@
       <button type="button" id="openEnvironment" class="dark-button" popovertarget="environmentPanel">本地环境</button>
       <section id="environmentPanel" popover="auto" aria-labelledby="openEnvironment">
         <div id="metaInfo">正在读取本地环境…</div>
+        <form id="keyForm" class="environment-keys">
+          <fieldset id="keyControls" class="choice-list" disabled>
+            <legend>默认 SSH 密钥</legend>
+            <button type="button" id="keyPicker" popovertarget="sshKeySelect" disabled><span id="keyPickerName">正在读取密钥…</span></button>
+            <div id="sshKeySelect" popover="auto" role="group" aria-label="选择默认 SSH 密钥"></div>
+            <div id="keyDeletePrompt" hidden>
+              <p id="keyDeleteText"></p>
+              <button type="button" id="cancelKeyDelete">取消</button>
+              <button type="button" id="confirmKeyDelete" class="danger">移入 Windows 回收站</button>
+            </div>
+            <div class="key-controls">
+              <input id="keyName" aria-label="新密钥文件名" placeholder="新密钥名称（留空自动命名）" maxlength="200" autocomplete="off" spellcheck="false">
+              <button type="submit" id="generateKey">生成新密钥</button>
+            </div>
+          </fieldset>
+          <small id="keyFeedback" role="status"></small>
+        </form>
       </section>
     </div>
   </header>
@@ -148,6 +165,16 @@
   </main>
   <div id="copyFeedback" role="status" aria-live="polite"></div>
 
+  <template id="deviceCodeAction">
+    <button type="button" class="device-code-copy" title="复制一次性验证码">
+      <code></code>
+      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+        <rect x="7" y="7" width="10" height="10" rx="2"/>
+        <path d="M12 5V4a1.5 1.5 0 0 0-1.5-1.5h-6A2 2 0 0 0 2.5 4.5v6A1.5 1.5 0 0 0 4 12h1"/>
+      </svg>
+    </button>
+    <span class="device-code-status" role="status"></span>
+  </template>
   <template id="authFields">
     <fieldset class="choice-list">
       <legend>Codex 认证方式</legend>
@@ -197,6 +224,7 @@
         </div>
       </div>
       <div class="dialog-actions">
+        <button id="reauthChatgpt" type="button" hidden>重新登录 / 更换账号</button>
         <button id="closeAuth" type="button">取消</button>
         <button id="saveAuth" class="primary">应用到此实例</button>
       </div>
@@ -210,7 +238,11 @@
       <label class="radio"><input type="radio" name="deleteMode" value="1" checked><span>仅删除管理器记录（保留隧道和 SSH 配置）</span></label>
       <label class="radio"><input type="radio" name="deleteMode" value="2"><span>删除记录并停止该实例的后台 SSH 隧道（保留 SSH 配置）</span></label>
       <label class="radio"><input type="radio" name="deleteMode" value="3"><span>删除记录、停止隧道，并移除指向该实例的 autodl-current SSH 配置</span></label>
-      <small>三种方式都不会删除共用的本地密钥、服务器上的 authorized_keys、Codex 账号和项目文件，也不会改动 Codex 桌面端保存的连接。</small>
+      <div id="deleteRemoteOption" hidden>
+        <label class="radio"><input type="checkbox" id="revokeKey" checked><span>同时撤销此实例绑定的远端公钥</span></label>
+        <small>实例需在线。其他使用同一把密钥登录该 SSH 账户的客户端也会失去这项授权。取消勾选可仅清理本机。</small>
+      </div>
+      <small>本地密钥、远端项目和 Codex 账号均保留。</small>
       <div class="dialog-actions"><button value="cancel" formnovalidate>取消</button><button value="confirm" class="danger">确认删除</button></div>
     </form>
   </dialog>

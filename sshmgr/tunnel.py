@@ -8,6 +8,7 @@ from enum import Enum
 
 from . import config as cfg
 from .config import Failure
+from .identity import key_path
 from .proc import require_tools, run, run_ssh, tail
 from .store import safe_name
 
@@ -230,6 +231,18 @@ def _paths(instance):
             "stdout": cfg.LOG_DIR / f"tunnel-{safe}.stdout.log", "stderr": cfg.LOG_DIR / f"tunnel-{safe}.stderr.log"}
 
 
+def _pid_identity(pid_file):
+    # 旧 PID 文件只有一行；使用其他密钥时另存文件名，孤儿清理仍须精确核对 -i。
+    lines = pid_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    if len(lines) not in (1, 2) or not lines[0].strip().isdigit():
+        return None
+    try:
+        identity = key_path(lines[1]) if len(lines) == 2 else cfg.KEY_PATH
+    except Failure:
+        return None
+    return int(lines[0].strip()), identity
+
+
 def _owned_process(instance):
     """读取 PID 文件；只有进程确实是指向该实例代理端口的 ssh 时才返回 psutil.Process。"""
     import psutil
@@ -237,11 +250,11 @@ def _owned_process(instance):
     pid_file = _paths(instance)["pid"]
     if not pid_file.exists():
         return None
-    text = pid_file.read_text(encoding="ascii", errors="replace").strip()
-    if not text.isdigit():
+    saved = _pid_identity(pid_file)
+    if not saved:
         return None
     try:
-        process = psutil.Process(int(text))
+        process = psutil.Process(saved[0])
         arguments = process.cmdline()
         command_line = " ".join(arguments).casefold()
         port = int(instance.proxy_port)
@@ -421,7 +434,7 @@ def start_reverse_tunnel(instance, reporter):
     reporter.step(f"启动 SSH 反向隧道（本地 Clash {port} -> 远程 127.0.0.1:{port}）")
     cfg.LOG_DIR.mkdir(parents=True, exist_ok=True)
     cfg.TUNNEL_DIR.mkdir(parents=True, exist_ok=True)
-    args = [require_tools()["ssh"], "-N", "-T", "-i", str(cfg.KEY_PATH),
+    args = [require_tools()["ssh"], "-N", "-T", "-i", str(instance.identity_path),
             "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
             "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
             "-o", "StrictHostKeyChecking=accept-new", "-E", str(paths["log"]),
@@ -435,7 +448,10 @@ def start_reverse_tunnel(instance, reporter):
     temp_pid = paths["pid"].with_suffix(".pid.tmp")
     try:
         # 先记录 PID，确保工具崩溃或用户取消时仍可识别并清理该进程。
-        temp_pid.write_text(str(process.pid), encoding="ascii")
+        record = str(process.pid)
+        if instance.identity_path != cfg.KEY_PATH:
+            record += "\n" + instance.key_name
+        temp_pid.write_text(record, encoding="utf-8")
         os.replace(temp_pid, paths["pid"])
 
         time.sleep(2)
@@ -503,14 +519,14 @@ def _orphan_process(pid_file):
     import psutil
 
     try:
-        text = pid_file.read_text(encoding="ascii", errors="replace").strip()
-        if not text.isdigit():
+        saved = _pid_identity(pid_file)
+        if not saved:
             return None
         signature = _orphan_signature(pid_file)
         if signature is None:
             return None
         safe, ssh_port = signature
-        process = psutil.Process(int(text))
+        process = psutil.Process(saved[0])
         arguments = process.cmdline()
         if process.name().casefold() not in ("ssh.exe", "ssh"):
             return None
@@ -524,7 +540,7 @@ def _orphan_process(pid_file):
         options = {value.casefold() for value in values("-o")}
         if not {"identitiesonly=yes", "batchmode=yes", "exitonforwardfailure=yes"} <= options:
             return None
-        if not any(_same_path(value, cfg.KEY_PATH) for value in values("-i")):
+        if not any(_same_path(value, saved[1]) for value in values("-i")):
             return None
         expected_logs = (cfg.LOG_DIR / f"tunnel-{safe}.log", cfg.APP_ROOT / "logs" / f"tunnel-{safe}.log")
         if not any(_same_path(value, expected) for value in values("-e") for expected in expected_logs):

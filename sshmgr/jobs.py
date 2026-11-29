@@ -6,6 +6,7 @@ import threading
 import time
 import traceback
 import uuid
+from contextlib import contextmanager
 from datetime import datetime
 
 from .config import SESSION_LOG, Cancelled, Failure, Reporter
@@ -114,13 +115,21 @@ class JobManager:
 
     @property
     def busy(self):
-        job = self.current
-        return job is not None and job.state in ACTIVE
+        return self._lock.locked() or (self.current is not None and self.current.state in ACTIVE)
+
+    @contextmanager
+    def while_idle(self):
+        if not self._lock.acquire(blocking=False):
+            raise Failure("其他 SSH 操作正在执行，请稍后重试。")
+        try:
+            if self.current is not None and self.current.state in ACTIVE:
+                raise Failure("已有任务正在执行，请等待完成或先取消。")
+            yield
+        finally:
+            self._lock.release()
 
     def start(self, kind, title, target, *args):
-        with self._lock:
-            if self.busy:
-                raise Failure("已有任务正在执行，请等待完成或先取消。")
+        with self.while_idle():
             job = Job(kind, title)
             self.current = job  # 新任务替换旧任务，旧任务里的一次性验证码随之丢弃
         threading.Thread(target=self._run, args=(job, target, args), name=f"ssh-job-{job.id}", daemon=True).start()

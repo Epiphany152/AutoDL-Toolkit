@@ -145,12 +145,14 @@ class RemoteScriptTests(unittest.TestCase):
         instance = store.Instance(name="Box", user="root", host="connect.example.com", port=23456,
                                   proxy_port=7898, work_dir="/root/project dir")
         command = codex.remote_init_command(instance)
-        # 实例自己的代理端口和工作目录必须真的传给远程脚本。
+        # 代理按实例配置；旧记录的工作目录只用于显示。
         self.assertIn("AUTODL_PROXY_PORT=7898", command)
-        self.assertIn("AUTODL_WORK_DIR='/root/project dir'", command)
+        self.assertNotIn("AUTODL_WORK_DIR", command)
         encoded = re.search(r"printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d \| ", command).group(1)
         script = base64.b64decode(encoded).decode("utf-8")
         self.assertNotIn("\r", script)
+        self.assertNotIn("graduation-design", script)
+        self.assertNotIn("WORK_DIR", script)
         self.assertTrue(script.startswith("set -euo pipefail") and "REMOTE_INIT_DONE" in script)
 
     def test_remote_initialization_requires_healthy_proxy(self):
@@ -1044,6 +1046,12 @@ class TunnelLifecycleTests(TempPaths):
                           command(port="2222")):
             with patch("psutil.Process", return_value=Process(arguments)):
                 self.assertIsNone(tunnel._orphan_process(paths["pid"]))
+        custom = config.KEY_PATH.parent / "项目 key"
+        paths["pid"].write_text("45678\n" + custom.name, encoding="utf-8")
+        with patch("psutil.Process", return_value=Process(command(key=str(custom)))):
+            self.assertIsNotNone(tunnel._orphan_process(paths["pid"]))
+        with patch("psutil.Process", return_value=Process(command())):
+            self.assertIsNone(tunnel._orphan_process(paths["pid"]))
 
     def test_orphans_are_listed_and_stopped(self):
         paths = tunnel._paths(self.instance)
@@ -1108,6 +1116,26 @@ class JobTests(TempPaths):
 
 
 class FlowTests(TempPaths):
+    def test_new_instances_bind_default_key_and_old_instances_keep_original_key(self):
+        reporter = Reporter()
+        legacy = store.new_instance("root", "legacy.example", 22, "旧实例")
+        legacy.work_dir = "/root/previous"
+        store.save_instance(legacy, reporter)
+        with patch.object(flows, "require_tools"), patch.object(flows, "ensure_key_pair", return_value="ssh-ed25519 AAAA"), \
+             patch.object(flows, "test_key_auth", return_value=True), \
+             patch.object(flows, "complete_setup", side_effect=lambda i, j, a: store.save_instance(i, j)), \
+             patch.object(flows, "default_key", return_value=config.KEY_PATH.parent / "selected"):
+            flows.initialize(reporter, "new", "root", "new.example", 22, "新实例")
+            flows.initialize(reporter, "clone", "root", "moved.example", 23, "旧实例")
+        saved = store.find_instance("new.example", 22)
+        self.assertEqual((saved.identity_path.name, saved.work_dir), ("selected", ""))
+        args = proc.ssh_args(saved)
+        self.assertEqual(args[args.index("-i") + 1], str(saved.identity_path))
+        sshconfig.update_alias(saved, reporter)
+        self.assertIn(str(saved.identity_path).replace("\\", "/"), config.SSH_CONFIG.read_text(encoding="utf8"))
+        old = store.find_instance("moved.example", 23)
+        self.assertEqual((old.identity_path, old.work_dir), (config.KEY_PATH, "/root/previous"))
+
     def test_declined_connect_is_cancelled_not_done(self):
         instance = store.new_instance("root", "a.example.com", 1000)
         job = Job("connect", "连接")

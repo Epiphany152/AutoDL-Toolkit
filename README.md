@@ -135,6 +135,14 @@ E:\AutoDL-SSH-Tools\AutoDLToolkit-Data\
 
 SSH 私钥、`known_hosts` 与用户 SSH `config` 仍保留在 `%USERPROFILE%\.ssh\`，不属于本次数据目录范围，也不会被程序迁移或删除。
 
+### SSH 密钥与远程目录
+
+在 SSH 页右上角打开「本地环境」。点选文件名即可把当前 Windows 用户 `%USERPROFILE%\.ssh` 中的密钥设为默认。输入名称后点「生成新密钥」可创建一对免口令 Ed25519 密钥，留空会自动命名。自动连接支持免口令的 Ed25519、RSA 和 ECDSA 私钥。删除未绑定的本地密钥时，私钥及匹配的公钥会移入 Windows 系统回收站。选中这两个文件并点击「还原」，即可恢复到原位置。旧版移入 `.ssh\.autodl-trash` 的文件可手动移回 `.ssh`。
+
+首次使用可直接初始化：旧版用户默认复用原专用密钥，全新安装默认使用 `autodl_toolkit`，缺失时自动生成。已保存实例优先使用各自的密钥。重新初始化或连接时，若原私钥不可用或服务器明确拒绝认证，工具会尝试当前默认密钥，必要时提示输入一次 SSH 密码。验证成功后更新绑定，并撤销同一远端账户上可辨认的旧公钥。网络或主机指纹异常会中止操作。远程初始化不再创建项目工作目录；旧实例记录的目录仍可在连接信息中查看。
+
+删除实例时，第三种方式默认先通过 SSH 撤销该实例在远端账户 `~/.ssh/authorized_keys` 中绑定的公钥，再清理本地记录、隧道与别名。撤销需要实例在线，失败时保留记录供重试。取消勾选「同时撤销」可离线清理本机。使用同一把密钥登录同一远端账户的其他客户端也会受撤销影响。旧版已删除记录留下的授权无法自动认领，可对照公钥指纹在服务器上核对。
+
 ## 浏览器扩展
 
 扩展位于 `grab\extension\`，用于在已登录 AutoDL 的标签页中执行**只读**查询。
@@ -210,7 +218,7 @@ Transition was aborted because of invalid state. ViewTransition opt-in disabled
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-当前基线：129 项测试，124 通过，0 失败，5 项依赖 POSIX bash 的远程脚本测试在 Windows 下跳过。
+本次 Windows 基线共 181 项测试，176 项通过，5 项需要 Linux/macOS 的 POSIX Bash 环境。
 
 测试覆盖：
 

@@ -9,7 +9,6 @@ if [ "$PROXY_PORT" -lt 1 ] || [ "$PROXY_PORT" -gt 65535 ]; then
     exit 20
 fi
 PROXY_URL="http://127.0.0.1:${PROXY_PORT}"
-WORK_DIR="${AUTODL_WORK_DIR:-/root/autodl-tmp/graduation-design}"
 START_MARKER="# >>> AUTODL MANAGER PROXY >>>"
 END_MARKER="# <<< AUTODL MANAGER PROXY <<<"
 PATH_START_MARKER="# >>> AUTODL MANAGER CODEX PATH >>>"
@@ -233,8 +232,6 @@ export PATH="$HOME/.local/bin:$PATH"
 
 echo "[OK] Shell 启动配置已改为动态检测代理端口，仅端口可连接时启用代理变量。"
 echo "[OK] Codex PATH 已在 Shell 初始化末尾配置（幂等更新）。"
-mkdir -p "$WORK_DIR"
-echo "[OK] 工作目录已确认：$WORK_DIR"
 
 if ! command -v codex >/dev/null 2>&1; then
     echo "[INFO] 未检测到 Codex CLI，开始安装官方独立版本..."
@@ -418,5 +415,5 @@ else
 fi
 
 echo "[INFO] 磁盘空间："
-df -h / "$WORK_DIR" 2>/dev/null || true
+df -h / "$HOME" 2>/dev/null || true
 echo "REMOTE_INIT_DONE"

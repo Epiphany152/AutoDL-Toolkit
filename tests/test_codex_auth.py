@@ -79,6 +79,34 @@ class ProviderTests(unittest.TestCase):
                 auth.configure(self.instance, self.job, auth.AuthChoice(mode="chatgpt"), saved=True)
             self.assertTrue(all(call.args[1] == "inspect" for call in rpc.call_args_list))
 
+    def test_chatgpt_already_active_requires_only_status_inspection(self):
+        with patch.object(auth, "remote", return_value=self.state) as rpc, patch.object(codex, "device_code_login") as login:
+            auth.configure(self.instance, self.job, auth.AuthChoice(mode="chatgpt"), saved=True)
+        rpc.assert_called_once_with(self.instance, "inspect")
+        login.assert_not_called()
+        self.job.ok.assert_called_once_with("此实例已在使用 ChatGPT 账号。")
+
+    def test_explicit_relogin_verifies_login_without_editing_provider(self):
+        choice = auth.AuthChoice(mode="chatgpt")
+        for final_mode in ("chatgpt", "none"):
+            with self.subTest(final_mode=final_mode), patch.object(codex, "device_code_login", return_value=True) as login, \
+                 patch.object(auth, "remote", side_effect=[self.state, {**self.state, "login": final_mode}]) as rpc:
+                if final_mode == "chatgpt":
+                    auth.configure(self.instance, self.job, choice, saved=True, reauthenticate=True)
+                else:
+                    with self.assertRaisesRegex(Failure, "未完成 ChatGPT 授权"):
+                        auth.configure(self.instance, self.job, choice, saved=True, reauthenticate=True)
+                login.assert_called_once_with(self.instance, self.job)
+                self.assertEqual([call.args for call in rpc.call_args_list], [(self.instance, "inspect")] * 2)
+
+    def test_stale_relogin_does_not_switch_active_provider(self):
+        self.state["config"] = 'model_provider = "another-provider"\n'
+        with patch.object(auth, "remote", return_value=self.state) as rpc, patch.object(codex, "device_code_login") as login:
+            with self.assertRaisesRegex(Failure, "当前认证方式已变化"):
+                auth.configure(self.instance, self.job, auth.AuthChoice(mode="chatgpt"), saved=True, reauthenticate=True)
+        login.assert_not_called()
+        rpc.assert_called_once_with(self.instance, "inspect")
+
     def test_user_catalog_and_unmanaged_provider_are_preserved(self):
         self.state["config"] = 'model_catalog_json = "/custom/catalog"\n'
         self.assertNotIn("ids", self.apply(self.api))

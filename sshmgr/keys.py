@@ -1,46 +1,39 @@
 """本地密钥、密钥认证探测，以及通过网页输入密码部署公钥。"""
 import re
+import shlex
+from pathlib import Path
 
 from . import config as cfg
 from .config import Failure
 from .proc import require_tools, run, run_ssh, tail
 
 KEY_OK = "AUTODL_KEY_AUTH_OK"
-DEPLOY_OK = "AUTODL_PUBLIC_KEY_INSTALLED"
 
 
-def ensure_key_pair(reporter):
-    """复用固定私钥；缺失时生成一次无口令 Ed25519 密钥（PowerShell 版也建议不设口令）。"""
-    reporter.step("检查本地 SSH 身份文件")
-    keygen = require_tools()["ssh-keygen"]
-    cfg.KEY_PATH.parent.mkdir(parents=True, exist_ok=True)
-    if not cfg.KEY_PATH.exists():
-        reporter.warn("没有找到固定私钥，将生成一次新的 Ed25519 密钥（不设置密钥口令，以便一键连接）。")
-        code, out, err = run([keygen, "-t", "ed25519", "-C", "codex-autodl", "-f", str(cfg.KEY_PATH), "-N", ""])
-        if code != 0 or not cfg.KEY_PATH.exists():
-            raise Failure("SSH 密钥生成失败。" + tail(out + err))
-    if not cfg.PUB_KEY_PATH.exists():
-        reporter.warn("公钥文件缺失，尝试从现有私钥重新导出公钥。")
-        code, out, _ = run([keygen, "-y", "-f", str(cfg.KEY_PATH)])
-        if code != 0 or not out.strip():
-            raise Failure("无法从私钥导出公钥。请检查私钥是否设置了口令或文件是否损坏。")
-        cfg.PUB_KEY_PATH.write_text(out.strip() + "\n", encoding="ascii")
-    pub_line = cfg.PUB_KEY_PATH.read_text(encoding="ascii", errors="replace").strip()
-    if not re.match(r"^ssh-ed25519\s+[A-Za-z0-9+/=]+", pub_line):
-        raise Failure(f"公钥格式不正确：{cfg.PUB_KEY_PATH}")
-    reporter.ok("本地私钥和公钥均可用。")
-    return pub_line
+def _accepts_identity(instance):
+    try:
+        connect(instance).close()
+    except paramiko_module().AuthenticationException as error:
+        # Paramiko 也用 AuthenticationException 表示认证期间超时或传输中断。
+        if isinstance(error, paramiko_module().BadAuthenticationType) or str(error) == "Authentication failed.":
+            return False
+        raise Failure("SSH 认证未能完成，请检查网络和服务器状态。") from None
+    return True
 
 
 def test_key_auth(instance, reporter, retries=1):
-    """True 表示私钥认证成功；False 表示需要部署公钥（或连接暂时失败）。
+    """False 只表示服务器明确拒绝认证；网络与指纹异常直接报告。
 
     retries 限制「清理旧指纹后重新验证」的次数，避免主机指纹持续变化时无限递归。
     """
     reporter.step("检查 SSH 密钥认证")
     code, out, err = run_ssh(instance, f"printf '{KEY_OK}\\n'", timeout=60)
     text = out + err
-    if code == 0 and KEY_OK in out:
+    if code == 0 and KEY_OK in out.splitlines():
+        # ssh.exe 也可能使用用户 config 中额外配置的 IdentityFile 或复用已有连接。
+        # 用只加载该实例私钥的连接核实，避免把另一把密钥误记为已授权。
+        if not _accepts_identity(instance):
+            return False
         reporter.ok("SSH 私钥认证成功，无需输入服务器密码。")
         return True
     if re.search(r"REMOTE HOST IDENTIFICATION HAS CHANGED|Host key verification failed", text, re.I):
@@ -55,11 +48,11 @@ def test_key_auth(instance, reporter, retries=1):
             raise Failure("清理旧 SSH 主机指纹失败。")
         reporter.ok("已删除该主机地址对应的旧指纹，重新验证新实例。")
         return test_key_auth(instance, reporter, retries - 1)
-    reporter.warn("当前实例尚未接受本地公钥，或 SSH 连接暂时失败。")
-    if tail(text):
-        reporter.detail(tail(text))
-    reporter.log_only("SSH 密钥认证探测返回非零状态；将由调用流程决定是否尝试密码认证部署公钥。")
-    return False
+    if code == 255 and re.search(rf"^{re.escape(instance.target)}: Permission denied \([^\n]+\)\.?\s*$",
+                                 err, re.MULTILINE | re.IGNORECASE):
+        reporter.warn("服务器未接受此实例的 SSH 密钥。")
+        return False
+    raise Failure(f"无法验证 {instance.target}:{instance.port}，请检查网络和实例状态。{tail(err or out)}")
 
 
 def paramiko_module():
@@ -71,7 +64,7 @@ def paramiko_module():
 
 
 def connect(instance, password=None):
-    """用 paramiko 连接：给了 password 用密码认证，否则用固定私钥。
+    """用 paramiko 连接：给了 password 用密码认证，否则用实例绑定的私钥。
 
     主机指纹只认 known_hosts 中已有的记录（前面的 ssh.exe 探测会按 accept-new 记录新主机），
     不认识或不一致的主机一律拒绝。认证失败时抛出 paramiko.AuthenticationException。
@@ -84,7 +77,11 @@ def connect(instance, password=None):
     options = dict(hostname=instance.host.lower(), port=int(instance.port), username=instance.user,
                    timeout=15, banner_timeout=30, auth_timeout=30, allow_agent=False, look_for_keys=False)
     if password is None:
-        options["key_filename"] = str(cfg.KEY_PATH)
+        try:
+            options["pkey"] = paramiko.PKey.from_path(instance.identity_path)
+        except (OSError, ValueError, TypeError, paramiko.SSHException, paramiko.UnknownKeyType):
+            client.close()
+            raise Failure("无法读取实例绑定的 SSH 私钥，请在本地环境中检查密钥。") from None
     else:
         options["password"] = password
     try:
@@ -100,21 +97,37 @@ def connect(instance, password=None):
         if "known_hosts" in str(error):
             raise Failure("known_hosts 中还没有这台主机的指纹，已拒绝连接。请确认网络能连到实例后重试。") from None
         raise Failure(f"SSH 连接失败：{error}") from None
+    except (paramiko.ssh_exception.NoValidConnectionsError, TimeoutError, ConnectionRefusedError):
+        client.close()
+        raise Failure(f"无法连接 {instance.host}:{instance.port}。请确认实例已开机且 SSH 端口可达。") from None
     except OSError as error:
         client.close()
         raise Failure(f"无法连接 {instance.host}:{instance.port}：{error}") from None
     return client
 
 
+def edit_authorization(client, action, public):
+    script = Path(__file__).with_name("remote_keys.py").read_text(encoding="utf-8")
+    command = shlex.join(["python3", "-c", script, action, public])
+    _, stdout, _ = client.exec_command(command, timeout=30)
+    output = stdout.read().splitlines()
+    if stdout.channel.recv_exit_status() or b"AUTODL_AUTHORIZED_KEYS_OK" not in output:
+        raise Failure("更新服务器 authorized_keys 失败，请检查远端 Python 3、文件权限和 SSH 配置。")
+
+
+def revoke_public_key(instance, public, *, verify_denied=False):
+    try:
+        with connect(instance) as client:
+            edit_authorization(client, "remove", public)
+    except paramiko_module().AuthenticationException:
+        raise Failure("服务器拒绝了用于撤销授权的 SSH 密钥，请先连接并更新实例。") from None
+    if verify_denied and _accepts_identity(instance):
+        raise Failure("已检查 authorized_keys，但服务器仍接受这把密钥。请检查其他授权文件或 SSH 证书。")
+
+
 def install_public_key(instance, pub_line, reporter):
-    """通过网页输入的密码登录一次，把公钥追加到 authorized_keys（不覆盖、不重复）。"""
-    reporter.step("将本地公钥部署到服务器（只追加，不覆盖原有 authorized_keys）")
-    escaped = pub_line.replace("'", "'\\''")
-    command = ("umask 077; mkdir -p ~/.ssh; chmod 700 ~/.ssh; touch ~/.ssh/authorized_keys; "
-               "chmod 600 ~/.ssh/authorized_keys; "
-               f"if ! grep -qxF '{escaped}' ~/.ssh/authorized_keys; then "
-               f"printf '%s\\n' '{escaped}' >> ~/.ssh/authorized_keys; fi; "
-               f"chmod 600 ~/.ssh/authorized_keys; echo {DEPLOY_OK}")
+    """通过网页输入的密码登录一次，并避免重复部署同一把公钥。"""
+    reporter.step("将本地公钥部署到服务器")
     reporter.warn("需要输入 AutoDL 实例的 SSH 登录密码来部署本地公钥。密码只用于这一次连接，不会保存，也不会写入日志。")
     paramiko = paramiko_module()
     client = None
@@ -133,13 +146,9 @@ def install_public_key(instance, pub_line, reporter):
     if client is None:
         raise Failure("密码认证连续失败 3 次，公钥未部署。请核对 AutoDL 控制台中的 SSH 密码。")
     try:
-        _, stdout, stderr = client.exec_command(command, timeout=60)
-        output = stdout.read().decode("utf-8", "replace") + stderr.read().decode("utf-8", "replace")
-        code = stdout.channel.recv_exit_status()
+        edit_authorization(client, "add", pub_line)
     finally:
         client.close()
-    if code != 0 or DEPLOY_OK not in output:
-        raise Failure(f"公钥部署失败（exit code: {code}）。请检查 SSH 地址、端口和服务器状态。")
     if not test_key_auth(instance, reporter):
         raise Failure("公钥部署命令已执行，但随后密钥认证仍未通过。请检查服务器 ~/.ssh/authorized_keys 权限及公钥内容。")
     reporter.ok("公钥部署并验证成功。")

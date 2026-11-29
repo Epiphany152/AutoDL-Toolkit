@@ -6,6 +6,8 @@
   const PREFIX = {step: "[执行]", ok: "[成功]", warn: "[提示]", fail: "[失败]", ask: "[确认]"};
   const isActive = state => state === "running" || state === "waiting";
   let job = null, lastSeq = 0, promptId = null, timer = null;
+  let expectingDeviceCode = false;
+  const deviceCodes = new Set();
   SSH.activeJob = () => job && isActive(job.state) ? job : null;
   let follow = true;  // 用户是否停留在日志底部；往上翻后暂停自动跟随
 
@@ -75,6 +77,36 @@
     });
   }
 
+  function renderLoginLine(text, body) {
+    const value = text.trim();
+    const isCode = /^[A-Z0-9]{3,8}(?:-[A-Z0-9]{3,8})+$/.test(value) ||
+      (expectingDeviceCode && /^[A-Za-z0-9-]{4,32}$/.test(value));
+    expectingDeviceCode = /\benter (?:this|the) one-time code\b/i.test(value);
+    if (!isCode) {
+      linkify(text, body);
+      return;
+    }
+    deviceCodes.add(value);
+    const action = $("deviceCodeAction").content.cloneNode(true);
+    const button = action.querySelector("button"), code = button.querySelector("code");
+    const status = action.querySelector('[role="status"]');
+    code.textContent = value;
+    body.append(button, status);
+    let reset;
+    button.addEventListener("click", async () => {
+      clearTimeout(reset);
+      try {
+        await navigator.clipboard.writeText(value);
+        status.textContent = "已复制";
+        reset = setTimeout(() => { status.textContent = ""; }, 2000);
+      } catch {
+        if (!button.isConnected) return;
+        window.getSelection().selectAllChildren(code);
+        status.textContent = "已选中，按 Ctrl+C 复制";
+      }
+    });
+  }
+
   function appendEvents(events) {
     const log = $("log");
     if (events.length) delete log.dataset.cleared;
@@ -88,7 +120,12 @@
       if (tagged) row.classList.add("remote-" + tagged[1].toLowerCase());
       time.textContent = event.time;
       if (PREFIX[event.level]) body.append(Object.assign(document.createElement("b"), {textContent: PREFIX[event.level] + " "}));
-      if (event.level === "secret") linkify(event.text, body); else body.append(event.text);
+      if (event.level === "secret") {
+        renderLoginLine(event.text, body);
+      } else {
+        expectingDeviceCode = false;
+        body.append(event.text);
+      }
       row.append(time, body);
       fragment.append(row);
     }
@@ -108,11 +145,15 @@
   }
 
   function logText() {
-    return Array.from($("log").children, row => {
+    const log = $("log");
+    let text = Array.from(log.children, row => {
       const time = row.querySelector("time")?.textContent || "";
-      const message = row.lastElementChild?.textContent || "";
+      const message = row.querySelector(".device-code-copy") ? "「已隐藏」" : row.lastElementChild.textContent;
       return [time && `[${time}]`, message].filter(Boolean).join(" ");
     }).join("\n");
+    // 即使用户清空过显示区，后续提示也可能再次引用本任务的验证码。
+    for (const code of deviceCodes) text = text.replaceAll(code, "「已隐藏」");
+    return text;
   }
 
   function setPromptDisabled(disabled) {
@@ -150,7 +191,8 @@
       return;
     }
     const rows = [["显示名称", item.name], ["主机名", `${item.user}@${item.host}`], ["SSH 端口", String(item.port)],
-      ["身份文件", SSH.meta.key_path], ["远程目录", item.work_dir], ["SSH 配置别名", SSH.meta.alias]];
+      ["身份文件", item.identity_file || SSH.meta.key_path], ["SSH 配置别名", SSH.meta.alias]];
+    if (item.work_dir) rows.push(["远程目录", item.work_dir]);
     if (!item.tunnel.running) rows.push(["代理来源", "连接时复用的远端代理（非本地受管隧道）"]);
     const signature = JSON.stringify(rows);
     if (signature !== resultSignature) {
@@ -174,6 +216,8 @@
       $("log").replaceChildren();
       delete $("log").dataset.cleared;
       lastSeq = 0;
+      expectingDeviceCode = false;
+      deviceCodes.clear();
       promptId = null;
       follow = true;
       SSH.feedback("jobFeedback", "");

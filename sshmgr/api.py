@@ -12,14 +12,15 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import config as cfg
-from . import flows, terminal
+from . import flows, identity, keys, terminal
 from . import codex_auth
 from .codex_auth import AuthChoice
 from .config import SESSION_LOG, Failure, Reporter
 from .jobs import JOBS
 from .proc import tools
 from .sshconfig import points_to, remove_alias_for
-from .store import find_instance, in_display_order, instance_id, load_instances, move_instance, parse_ssh_command, remove_instance
+from .store import (find_instance, in_display_order, instance_id, load_instances, move_instance,
+                    parse_ssh_command, remove_instance, shares_authorization)
 from .tunnel import list_orphans, stop_orphans, stop_tunnel, tunnel_status
 
 SERVICE = "autodl-toolkit"
@@ -69,6 +70,18 @@ class InitRequest(BaseModel):
 
 class DeleteRequest(Target):
     mode: Literal[1, 2, 3]
+    revoke_key: bool = False
+    instance_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+
+class KeySelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=200)
+
+
+class KeyGeneration(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str | None = Field(default=None, min_length=1, max_length=200)
 
 
 class InstanceId(BaseModel):
@@ -78,6 +91,7 @@ class InstanceId(BaseModel):
 
 class AuthRequest(InstanceId):
     auth: AuthChoice
+    reauthenticate: bool = Field(default=False, strict=True)
 
 
 class MoveRequest(InstanceId):
@@ -118,11 +132,41 @@ def _ensure_idle():
 @router.get("/meta")
 def meta():
     found = tools()
-    return {"service": SERVICE, "key_path": str(cfg.KEY_PATH), "proxy_port": cfg.PROXY_PORT,
+    return {"service": SERVICE, "key_path": str(identity.default_key()), "proxy_port": cfg.PROXY_PORT,
             "app_root": str(cfg.APP_ROOT), "log_dir": str(cfg.LOG_DIR),
             "ssh_config": str(cfg.SSH_CONFIG), "alias": cfg.ALIAS,
             "session_log": str(SESSION_LOG.path), "tools_ready": all(found.values()),
             "missing_tools": [name for name, path in found.items() if not path]}
+
+
+@router.get("/keys")
+def list_keys():
+    return identity.choices()
+
+
+@router.post("/keys/select")
+def select_key(request: KeySelection):
+    try:
+        return identity.configure(request.name)
+    except Failure as error:
+        _fail(400, str(error))
+
+
+@router.post("/keys/generate")
+def generate_key(request: KeyGeneration | None = None):
+    try:
+        return identity.generate(request.name if request else None)
+    except Failure as error:
+        _fail(400, str(error))
+
+
+@router.post("/keys/delete")
+def delete_key(request: KeySelection):
+    try:
+        with JOBS.while_idle():
+            return identity.delete_local(request.name, load_instances())
+    except Failure as error:
+        _fail(409, str(error))
 
 
 @router.get("/instances")
@@ -140,7 +184,7 @@ def instances():
         rows.append({"terminal_id": instance_id(item),
                      "name": item.name, "user": item.user, "host": item.host, "port": int(item.port),
                      "proxy_port": int(item.proxy_port), "work_dir": item.work_dir,
-                     "updated_at": item.updated_at,
+                     "updated_at": item.updated_at, "identity_file": str(item.identity_path),
                      "tunnel": tunnel_status(item), "alias": alias})
     try:
         # 初始化任务会先启动隧道、最后才保存实例；任务进行中不能把它当成孤儿。
@@ -209,10 +253,13 @@ def change_auth(request: AuthRequest):
         auth = request.auth.checked()
         if auth.mode == "auto":
             raise Failure("请选择要使用的认证方式。")
+        if request.reauthenticate and auth.mode != "chatgpt":
+            raise Failure("重新登录仅适用于 ChatGPT 账号。")
     except Failure as error:
         _fail(400, str(error))
     try:
-        job = JOBS.start("auth", f"更新 Codex 认证：{instance.name}", flows.change_auth, instance, auth)
+        job = JOBS.start("auth", f"更新 Codex 认证：{instance.name}", flows.change_auth,
+                         instance, auth, request.reauthenticate)
     except Failure as error:
         _fail(409, str(error))
     return {"job": job.snapshot()}
@@ -245,10 +292,31 @@ def cancel(request: CancelRequest):
 
 @router.post("/instances/delete")
 def delete(request: DeleteRequest):
-    """菜单 4 的三种删除方式。不会删除共用密钥、服务器文件或 Codex 桌面端的连接记录。"""
-    _ensure_idle()
+    try:
+        with JOBS.while_idle():
+            return _delete_instance(request)
+    except Failure as error:
+        _fail(409, str(error))
+
+
+def _delete_instance(request):
     instance = _instance_or_404(request)
     reporter = Reporter()
+    if request.revoke_key:
+        if request.mode != 3 or request.instance_id != instance_id(instance):
+            _fail(409, "撤销公钥需要确认当前实例和完整清理模式，请刷新列表。")
+        instance.validate()
+        public = identity.public_line(instance.identity_path)
+        if instance.public_key and instance.public_key != public:
+            _fail(409, "本机私钥与上次绑定的公钥不同，请先连接实例并更新绑定后再撤销。")
+        if shares_authorization(instance, public):
+            _fail(409, "另一个已保存实例共用此账户和密钥，请取消撤销授权以仅清理本机。")
+        try:
+            keys.revoke_public_key(instance, public, verify_denied=True)
+        except Failure as error:
+            reporter.log_only(f"撤销 {instance.name} 的 SSH 公钥未完成：{error}")
+            _fail(409, f"{error} 本地实例记录已保留。")
+        reporter.ok("已撤销此密钥在远端 SSH 账户上的授权。")
     orphan_hint = ""
     if request.mode == 1:
         status = tunnel_status(instance)
