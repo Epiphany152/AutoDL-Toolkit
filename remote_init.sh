@@ -14,6 +14,17 @@ END_MARKER="# <<< AUTODL MANAGER PROXY <<<"
 PATH_START_MARKER="# >>> AUTODL MANAGER CODEX PATH >>>"
 PATH_END_MARKER="# <<< AUTODL MANAGER CODEX PATH <<<"
 
+startup_tmp=""
+install_dir=""
+cleanup_init() {
+    if [ -n "$startup_tmp" ]; then rm -f -- "$startup_tmp"; fi
+    if [ -n "$install_dir" ]; then rm -rf -- "$install_dir"; fi
+}
+trap cleanup_init EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 # Replace a shell startup file without destroying a symlink that points at it.
 # Dotfile managers commonly link ~/.bashrc to a file inside a repository; a
 # plain `mv` onto the link would replace the link with a regular file and stop
@@ -55,6 +66,7 @@ write_atomically() {
     fi
     chmod --reference="$destination" "$source" 2>/dev/null || true
     mv "$source" "$destination"
+    startup_tmp=""
 }
 
 remove_legacy_proxy_lines() {
@@ -66,7 +78,7 @@ remove_legacy_proxy_lines() {
     # User-defined proxy settings with another URL are deliberately preserved.
     # Create the temporary file next to the real target so the final rename
     # stays on one filesystem and remains atomic.
-    tmp="$(mktemp "$(dirname "$destination")/.autodl-legacy.XXXXXX")"
+    startup_tmp="$(mktemp "$(dirname "$destination")/.autodl-legacy.XXXXXX")"
     awk -v proxy="$PROXY_URL" -v legacy_proxy="http://127.0.0.1:7897" '
         {
             line=$0
@@ -87,9 +99,9 @@ remove_legacy_proxy_lines() {
             }
             print
         }
-    ' "$file" > "$tmp"
+    ' "$file" > "$startup_tmp"
 
-    write_atomically "$destination" "$tmp"
+    write_atomically "$destination" "$startup_tmp"
 }
 
 proxy_port_open() {
@@ -123,13 +135,7 @@ write_proxy_block() {
         return 30
     fi
 
-    tmp="$(mktemp "$(dirname "$destination")/.autodl-proxy.XXXXXX")"
-    awk -v start="$START_MARKER" -v end="$END_MARKER" '
-        $0 == start { skip=1; next }
-        $0 == end   { skip=0; next }
-        !skip       { print }
-    ' "$file" > "$tmp"
-
+    startup_tmp="$(mktemp "$(dirname "$destination")/.autodl-proxy.XXXXXX")"
     {
         printf '%s\n' \
             "$START_MARKER" \
@@ -150,11 +156,14 @@ write_proxy_block() {
             'fi' \
             'case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac' \
             "$END_MARKER"
-        cat "$tmp"
-    } > "${destination}.new"
+        awk -v start="$START_MARKER" -v end="$END_MARKER" '
+            $0 == start { skip=1; next }
+            $0 == end   { skip=0; next }
+            !skip       { print }
+        ' "$file"
+    } > "$startup_tmp"
 
-    write_atomically "$destination" "${destination}.new"
-    rm -f "$tmp"
+    write_atomically "$destination" "$startup_tmp"
 }
 
 # Keep a PATH entry before the non-interactive early-return in common
@@ -175,24 +184,22 @@ write_codex_path_block() {
         return 31
     fi
 
-    tmp="$(mktemp "$(dirname "$destination")/.autodl-path.XXXXXX")"
+    startup_tmp="$(mktemp "$(dirname "$destination")/.autodl-path.XXXXXX")"
     awk -v start="$PATH_START_MARKER" -v end="$PATH_END_MARKER" '
         $0 == start { skip=1; next }
         $0 == end   { skip=0; next }
         !skip       { print }
-    ' "$file" > "$tmp"
+    ' "$file" > "$startup_tmp"
 
-    cat "$tmp" > "${destination}.new"
-    if [ -s "${destination}.new" ]; then
-        printf '\n' >> "${destination}.new"
+    if [ -s "$startup_tmp" ]; then
+        printf '\n' >> "$startup_tmp"
     fi
     printf '%s\n' \
         "$PATH_START_MARKER" \
         'case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac' \
-        "$PATH_END_MARKER" >> "${destination}.new"
+        "$PATH_END_MARKER" >> "$startup_tmp"
 
-    write_atomically "$destination" "${destination}.new"
-    rm -f "$tmp"
+    write_atomically "$destination" "$startup_tmp"
 }
 
 # Migrate only exact unmarked exports from older toolkit releases. Keep all
@@ -239,25 +246,26 @@ if ! command -v codex >/dev/null 2>&1; then
         echo "[ERROR] 服务器没有 curl，请先安装 curl 后重试。"
         exit 21
     fi
-    curl -fsSL --connect-timeout 20 https://raw.githubusercontent.com/openai/codex/main/scripts/install/install.sh -o /tmp/codex-install.sh
+    install_dir="$(mktemp -d "${TMPDIR:-/tmp}/autodl-codex.XXXXXXXX")"
+    installer="$install_dir/install.sh"
+    curl -fsSL --connect-timeout 20 https://raw.githubusercontent.com/openai/codex/main/scripts/install/install.sh -o "$installer"
     # 官方安装器把单个安装包下载硬编码为 300 秒；慢速网络下 200MB 的包会在
     # 下到一半时超时并反复重试。这里只放宽超时，不改动安装逻辑。
-    if grep -q '^RELEASES_ASSET_TIMEOUT=300$' /tmp/codex-install.sh; then
-        sed -i 's/^RELEASES_ASSET_TIMEOUT=300$/RELEASES_ASSET_TIMEOUT=3600/' /tmp/codex-install.sh
+    if grep -q '^RELEASES_ASSET_TIMEOUT=300$' "$installer"; then
+        sed -i 's/^RELEASES_ASSET_TIMEOUT=300$/RELEASES_ASSET_TIMEOUT=3600/' "$installer"
         echo "[INFO] 已将 Codex 安装器下载超时从 300 秒调整为 3600 秒，避免慢速网络下反复超时。"
     fi
     # 只拦截 Codex 安装包的下载：真正的 curl 仍由官方安装器调用，包装器只
     # 额外每秒报告一次文件大小。匹配不到、HEAD 失败或包装器出错时，安装器
     # 仍然走原来的 curl，进度展示永远不会影响安装结果。
     real_curl="$(command -v curl)"
-    progress_bin="/tmp/codex-progress-bin"
-    rm -rf "$progress_bin"
-    mkdir -p "$progress_bin"
+    progress_bin="$install_dir/codex-progress-bin"
+    mkdir "$progress_bin"
     cat > "$progress_bin/curl" <<'WRAPPER'
 #!/bin/bash
 # 下载进度包装器：真实下载交给原始 curl，本脚本只读取 -o 文件大小并输出
 # CODEX_PROGRESS <done> <total>。其它 curl 请求原样透传。
-real_curl="__REAL_CURL__"
+real_curl="${AUTODL_INSTALL_CURL:?}"
 out=""; url=""; mon=""; curl_pid=""
 args=("$@")
 forward=()
@@ -352,13 +360,11 @@ case "$url" in
 esac
 exec "$real_curl" "${forward[@]}"
 WRAPPER
-    sed -i "s|__REAL_CURL__|$real_curl|" "$progress_bin/curl"
     chmod +x "$progress_bin/curl"
     echo "[INFO] 正在下载并安装 Codex CLI。"
     install_status=0
     CODEX_INSTALLER_USE_RELEASES_OPENAI_COM="${CODEX_INSTALLER_USE_RELEASES_OPENAI_COM:-0}" \
-        PATH="$progress_bin:$PATH" sh /tmp/codex-install.sh <<< n || install_status=$?
-    rm -rf "$progress_bin"
+        AUTODL_INSTALL_CURL="$real_curl" PATH="$progress_bin:$PATH" sh "$installer" <<< n || install_status=$?
     if [ "$install_status" -ne 0 ]; then
         echo "[ERROR] Codex CLI 安装失败（退出码 $install_status）。"
         exit "$install_status"

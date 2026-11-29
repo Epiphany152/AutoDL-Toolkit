@@ -6,12 +6,12 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from test_api import PANEL, TempPaths, asgi
-from sshmgr import config, flows, identity, keys, remote_keys, store
+from sshmgr import config, flows, identity, keys, store
 from sshmgr.config import Failure, Reporter
 
 A = "ssh-ed25519 AAAA"
 B = "ssh-ed25519 BBBB"
-OTHER = b"ssh-rsa CCCC shared\n"
+OTHER = "ssh-rsa CCCC"
 
 
 class KeyLifecycleTests(TempPaths):
@@ -25,7 +25,7 @@ class KeyLifecycleTests(TempPaths):
         store.save_instance(self.instance, self.job)
         self.selected = self.enterContext(patch.object(flows, "default_key", return_value=identity.key_path("B")))
         self.files = {"A": A, "B": B}
-        self.authorized = OTHER + A.encode() + b" old comment\n"
+        self.authorized = {OTHER, A}
         self.installs = []
 
         def local(job, inst, **kwargs):
@@ -34,15 +34,15 @@ class KeyLifecycleTests(TempPaths):
             return self.files[inst.key_name]
 
         def accepted(inst, job):
-            return remote_keys.edit_keys(self.authorized, "remove", self.files[inst.key_name].encode()) != self.authorized
+            return self.files[inst.key_name] in self.authorized
 
         def install(inst, public, job):
             self.installs.append(inst.key_name)
-            self.authorized = remote_keys.edit_keys(self.authorized, "add", public.encode())
+            self.authorized.add(public)
 
         def revoke(inst, public, *, verify_denied=False):
             self.assertTrue(accepted(inst, self.job))
-            self.authorized = remote_keys.edit_keys(self.authorized, "remove", public.encode())
+            self.authorized.discard(public)
             if verify_denied:
                 self.assertFalse(accepted(inst, self.job))
 
@@ -68,7 +68,7 @@ class KeyLifecycleTests(TempPaths):
     def test_delete_reinitialize_a_b_a_each_requires_password_deployment(self):
         for name in ("B", "A"):
             self.assertEqual(self.delete(), 200)
-            self.assertEqual(self.authorized, OTHER)
+            self.assertEqual(self.authorized, {OTHER})
             self.selected.return_value = identity.key_path(name)
             self.initialize()
             self.assertEqual(store.load_instances()[0].key_name, name)
@@ -76,14 +76,14 @@ class KeyLifecycleTests(TempPaths):
 
     def test_missing_private_key_revokes_recorded_public_only_after_b_verified(self):
         del self.files["A"]
-        self.authorized += B.encode() + b"\n"
+        self.authorized.add(B)
         flows.connect_saved(self.job, self.instance)
-        self.assertEqual(self.authorized, OTHER + B.encode() + b"\n")
+        self.assertEqual(self.authorized, {OTHER, B})
         self.assertEqual(self.installs, [])
         self.assertEqual(store.load_instances()[0].public_key, B)
 
     def test_server_rejects_a_and_b_needs_password(self):
-        self.authorized = OTHER
+        self.authorized = {OTHER}
         self.initialize()
         self.assertEqual(self.installs, ["B"])
         self.assertEqual(store.load_instances()[0].key_name, "B")
@@ -94,7 +94,7 @@ class KeyLifecycleTests(TempPaths):
         with self.assertRaises(Failure):
             self.initialize()
         self.revoke.assert_not_called()
-        self.assertIn(A.encode(), self.authorized)
+        self.assertIn(A, self.authorized)
         self.assertEqual(store.load_instances()[0].key_name, "A")
 
     def test_offline_does_not_replace_and_delete_retains_local_state(self):
@@ -127,26 +127,6 @@ class KeyLifecycleTests(TempPaths):
                 keys.test_key_auth(self.instance, self.job)
         with patch.object(keys, "run_ssh", return_value=(255, "", "root@fixture.invalid: Permission denied (publickey).")):
             self.assertFalse(keys.test_key_auth(self.instance, self.job))
-
-    def test_matching_respects_options_comments_and_duplicates(self):
-        untouched = b"# ssh-ed25519 AAAA\nssh-rsa CCCC comment ssh-ed25519 AAAA\n"
-        source = untouched + b'command="with spaces",no-pty ssh-ed25519 AAAA personal\nssh-ed25519 AAAA\n'
-        self.assertEqual(remote_keys.edit_keys(source, "add", A.encode()), source)
-        self.assertEqual(remote_keys.edit_keys(source, "remove", A.encode()), untouched)
-        self.assertEqual(remote_keys.edit_keys(untouched, "remove", A.encode()), untouched)
-
-    def test_authorized_file_replacement_failure_preserves_contents(self):
-        path = Path(self.temp.name) / "authorized_keys"
-        path.write_bytes(OTHER)
-        owner = path.stat().st_uid
-        with patch.object(remote_keys.os, "replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
-            remote_keys.update_file(path, "add", A.encode(), owner)
-        self.assertEqual(path.read_bytes(), OTHER)
-        remote_keys.update_file(path, "add", A.encode(), owner)
-        remote_keys.update_file(path, "add", A.encode(), owner)
-        self.assertEqual(path.read_bytes().count(A.encode()), 1)
-        remote_keys.update_file(path, "remove", A.encode(), owner)
-        self.assertEqual(path.read_bytes(), OTHER)
 
     def test_alternate_authorization_after_revoke_is_reported(self):
         # 这里调用实际撤销函数，唯独替换 SSH 传输。

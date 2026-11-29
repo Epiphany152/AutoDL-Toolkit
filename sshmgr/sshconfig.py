@@ -1,5 +1,9 @@
 """维护 Windows ~/.ssh/config 中管理器专属的 autodl-current 配置块。"""
+import os
 import re
+import stat
+import tempfile
+from pathlib import Path
 
 from . import config as cfg
 
@@ -19,9 +23,29 @@ def _read():
 
 
 def _write(text):
-    cfg.SSH_CONFIG.parent.mkdir(parents=True, exist_ok=True)
-    with open(cfg.SSH_CONFIG, "w", encoding="utf-8", errors="surrogateescape", newline="") as handle:
-        handle.write(text)
+    path = cfg.SSH_CONFIG.resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".autodl-ssh-")
+    temp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape", newline="") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if path.exists():
+            if os.name == "nt":
+                # ReplaceFileW retains the original Windows access control list.
+                import ctypes
+                replace = ctypes.WinDLL("kernel32", use_last_error=True).ReplaceFileW
+                replace.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_wchar_p,
+                                    ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p)
+                if not replace(str(path), str(temp), None, 0, None, None):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                return
+            temp.chmod(stat.S_IMODE(path.stat().st_mode))
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def update_alias(instance, reporter):

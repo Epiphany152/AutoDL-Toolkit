@@ -3,6 +3,8 @@
 所有修改类接口都用 POST：AutoDL Grab 的中间件只放行带 x-grab-panel 头、且来源为本机面板的 POST，
 这样 SSH 管理接口自动获得同样的跨站请求防护。
 """
+import asyncio
+from contextlib import asynccontextmanager, contextmanager
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException
@@ -52,7 +54,16 @@ class SshRoute(APIRoute):
         return route
 
 
-router = APIRouter(prefix="/api/ssh", route_class=SshRoute)
+@asynccontextmanager
+async def ssh_lifespan(app):
+    JOBS.open()
+    try:
+        yield
+    finally:
+        await asyncio.to_thread(JOBS.shutdown)
+
+
+router = APIRouter(prefix="/api/ssh", route_class=SshRoute, lifespan=ssh_lifespan)
 
 
 class Target(BaseModel):
@@ -117,16 +128,28 @@ def _fail(status, message):
     raise HTTPException(status_code=status, detail=message)
 
 
-def _instance_or_404(target):
-    instance = find_instance(target.host, target.port, target.name)
+def _instance_or_404(target, *, require_unique=True):
+    if require_unique:
+        matches = [item for item in load_instances() if item.same_address(target.host, target.port)
+                   and (not target.name or item.name.casefold() == target.name.casefold())]
+        if len(matches) > 1:
+            _fail(409, "该地址对应多个实例，无法确定隧道归属，请刷新列表并选择实例。")
+        instance = next(iter(matches), None)
+    else:
+        instance = find_instance(target.host, target.port, target.name)
     if instance is None:
         _fail(404, "没有找到该实例记录，请刷新列表。")
     return instance
 
 
-def _ensure_idle():
-    if JOBS.busy:
-        _fail(409, "有任务正在执行，请等待完成或先取消。")
+@contextmanager
+def _idle_tunnel_operation():
+    # 从查找实例或孤儿进程到清理 PID 全程占用任务锁，避免误操作刚启动的隧道。
+    try:
+        with JOBS.while_idle():
+            yield
+    except Failure as error:
+        _fail(409, str(error))
 
 
 @router.get("/meta")
@@ -300,7 +323,7 @@ def delete(request: DeleteRequest):
 
 
 def _delete_instance(request):
-    instance = _instance_or_404(request)
+    instance = _instance_or_404(request, require_unique=request.mode != 1)
     reporter = Reporter()
     if request.revoke_key:
         if request.mode != 3 or request.instance_id != instance_id(instance):
@@ -356,23 +379,23 @@ def _delete_instance(request):
 @router.post("/orphans/stop")
 def stop_orphaned_tunnels():
     """停止没有实例记录可管理的隧道（例如用模式 1 删除实例后留下的进程）。"""
-    _ensure_idle()
-    try:
-        items = load_instances()
-    except Failure as error:
-        _fail(500, str(error))
-    reporter = Reporter()
-    stop_orphans(items, reporter)
+    with _idle_tunnel_operation():
+        try:
+            items = load_instances()
+        except Failure as error:
+            _fail(500, str(error))
+        reporter = Reporter()
+        stop_orphans(items, reporter)
     return {"messages": reporter.messages}
 
 
 @router.post("/tunnel/stop")
 def stop(request: Target):
     """菜单 5。"""
-    _ensure_idle()
-    instance = _instance_or_404(request)
-    reporter = Reporter()
-    stopped = stop_tunnel(instance, reporter)
+    with _idle_tunnel_operation():
+        instance = _instance_or_404(request)
+        reporter = Reporter()
+        stopped = stop_tunnel(instance, reporter)
     if stopped:
         reporter.warn("隧道停止后，后续新开的 Shell 会自动检测代理端口；已经打开的远程终端请执行 source ~/.bashrc 刷新当前代理环境。")
     elif not reporter.messages:

@@ -168,8 +168,40 @@ class LifespanIntegrationTests(unittest.TestCase):
         status, _, payload = asgi("POST", "/api/ssh/job/cancel", {"job_id": "missing"}, PANEL)
         self.assertEqual(status, 409)
 
+    def test_unified_lifespan_cancels_an_ssh_prompt(self):
+        from sshmgr import api
+        from sshmgr.jobs import JobManager
+        manager = JobManager()
+
+        async def scenario():
+            with patch.object(grab_app, "DATA", self.data), patch.object(api, "JOBS", manager):
+                async with hub.app.router.lifespan_context(hub.app):
+                    job = manager.start("test", "shutdown", lambda j: j.password("test prompt"))
+                    async with asyncio.timeout(3):
+                        while not job.snapshot()["prompt"]:
+                            await asyncio.sleep(0.01)
+                self.assertEqual(job.state, "cancelled")
+                self.assertIsNone(job.prompt)
+                self.assertTrue(job.finished_at)
+        asyncio.run(scenario())
+
 
 class LauncherIntegrationTests(unittest.TestCase):
+    def test_dependency_checker_honors_pep440_and_markers(self):
+        self.assertGreater(check_deps.compare("1.0.post1", "1.0"), 0)
+        self.assertLess(check_deps.compare("1.0a1", "1.0b1"), 0)
+        self.assertGreater(check_deps.compare("1.0rc1", "1.0a2"), 0)
+        self.assertFalse(check_deps.satisfied("0.162.0.post1", "==", "0.162.0"))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "requirements.txt"
+            for installed, specifier, ok in (("1.0.post1", "==1.0", False), ("1.0a1", ">=1.0b1", False),
+                    ("1.0rc1", ">=1.0a2", True), ("1.0.0", "==1.0", True), ("1.2.4", "~=1.2.3", True)):
+                path.write_text(f"example{specifier}\nabsent; python_version < '2'\n", encoding="utf8")
+                with self.subTest(installed=installed, specifier=specifier), patch.object(check_deps, "REQUIREMENTS", path), \
+                        patch.object(check_deps.metadata, "version", return_value=installed) as version, patch("builtins.print"):
+                    self.assertEqual(check_deps.main() == 0, ok)
+                    version.assert_called_once_with("example")
+
     def test_requirements_are_satisfied_by_the_active_environment(self):
         self.assertEqual(check_deps.main(), 0)
 

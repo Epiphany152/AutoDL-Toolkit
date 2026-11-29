@@ -1,0 +1,2 @@
+remote_init.sh text eol=lf
+sshmgr/remote_keys.sh text eol=lf

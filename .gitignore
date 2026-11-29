@@ -14,13 +14,27 @@ htmlcov/
 # Local runtime data and browser state
 .local/
 data/
+AutoDLToolkit-Data/
 browser/
 logs/*
 !logs/.gitkeep
 *.log
+*.pid
+*.pid.tmp
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+instances.json
+ssh-identity.json
 
 # Local environment files (keep distributable templates)
 .env
@@ -30,10 +44,21 @@ logs/*
 !.env.template
 
 # Credentials and browser login state
+.ssh/
+auth.json
+autodl-key-*
+autodl_toolkit
+autodl_toolkit_*
+!autodl_toolkit_*.*
 *.pem
 *.key
+*.ppk
 id_rsa
 id_ed25519
+id_ecdsa
+id_dsa
+known_hosts
+known_hosts.old
 cookies.txt
 cookie.json
 cookies.json

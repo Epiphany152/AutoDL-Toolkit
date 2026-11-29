@@ -21,14 +21,40 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def provider_opener(url):
+    handlers = [NoRedirect()]
+    if url.startswith("http://"):
+        handlers.append(ProxyHandler({}))
+    return build_opener(*handlers)
+
+
+def validate_native_catalog(raw, models):
+    slugs = [model.get("slug") if isinstance(model, dict) else None for model in models]
+    if any(not isinstance(s, str) or not s.strip() or s != s.strip() for s in slugs) or len(set(slugs)) != len(slugs):
+        raise AuthError("Codex 模型目录中的 slug 必须非空、唯一且没有首尾空格。")
+    # Let this instance's CLI deserialize its own ModelsResponse schema, offline.
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "models.json"
+        path.write_bytes(raw)
+        try:
+            output = subprocess.check_output([
+                "codex", "-c", "model_catalog_json=" + json.dumps(str(path)),
+                "-c", 'model_provider="catalog-check"', "-c", 'model_providers.catalog-check.name="Catalog check"',
+                "-c", 'model_providers.catalog-check.base_url="http://127.0.0.1:1/v1"', "debug", "models"
+            ], cwd=directory, env=dict(os.environ, CODEX_HOME=directory), stdin=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=12)
+            parsed = {model["slug"] for model in json.loads(output)["models"]}
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            raise AuthError("远端 Codex CLI 无法解析服务商的原生模型目录，请检查目录格式和 CLI 版本。") from None
+        if not set(slugs) <= parsed:
+            raise AuthError("远端 Codex CLI 未识别服务商返回的完整模型目录。")
+
+
 def model_directory(url, key, version):
     request = Request(url + "/models?client_version=" + version,
                       headers={"Authorization": "Bearer " + key, "Accept": "application/json"})
     try:
-        handlers = [NoRedirect()]
-        if url.startswith("http://"):  # 仅允许回环 HTTP；密钥不经过系统代理。
-            handlers.append(ProxyHandler({}))
-        with build_opener(*handlers).open(request, timeout=15) as response:
+        with provider_opener(url).open(request, timeout=15) as response:
             raw = response.read(4 * 1024 * 1024 + 1)
         if len(raw) > 4 * 1024 * 1024:
             raise AuthError("模型目录过大，未更改认证。")
@@ -42,8 +68,12 @@ def model_directory(url, key, version):
     except (OSError, ValueError):
         raise AuthError("无法读取模型目录，请检查实例网络、Base URL 和响应格式。")
     if isinstance(data, dict) and isinstance(data.get("models"), list) and data["models"]:
-        if all(isinstance(m, dict) and isinstance(m.get("slug"), str) and m["slug"] for m in data["models"]):
-            return {"kind": "native", "count": len(data["models"])}
+        models = data["models"]
+        if any(isinstance(m, dict) and isinstance(m.get("slug"), str) and key in m["slug"] for m in models):
+            raise AuthError("模型目录包含敏感内容，已停止配置。")
+        validate_native_catalog(raw, models)
+        ids = [m["slug"] for m in models if m.get("supported_in_api") and m.get("visibility") == "list"]
+        return {"kind": "native", "count": len(models), "ids": ids}
     if isinstance(data, dict) and isinstance(data.get("data"), list):
         ids = [m["id"] for m in data["data"] if isinstance(m, dict) and isinstance(m.get("id"), str)
                and m["id"].strip()]
@@ -79,11 +109,18 @@ def config_bytes(path):
         return b""
 
 
+def config_path(home):
+    path = (home / "config.toml").resolve()
+    if home.resolve() not in path.parents:
+        raise AuthError("远端 config.toml 指向 CODEX_HOME 之外，请先在实例上核对配置链接。")
+    return path
+
+
 def inspect(home, data):
     codex = shutil.which("codex")
     if not codex:
         raise AuthError("远端登录 Shell 未找到 Codex CLI，请先完成实例初始化。")
-    raw = config_bytes(home / "config.toml")
+    raw = config_bytes(config_path(home))
     result = subprocess.run([codex, "-c", 'model_provider="openai"', "login", "status"],
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
     status = result.stdout.decode("utf-8", "replace").lower()
@@ -118,12 +155,12 @@ def apply(home, data):
     info = home.stat()
     if info.st_uid != os.geteuid() or info.st_mode & 0o022:
         raise AuthError("远端 Codex 目录需要归当前用户所有，且不能允许组或其他用户写入。")
-    config = (home / "config.toml").resolve()
     # 同一远端用户可能由多个 Toolkit 管理。先核对读取时的版本，再原子切换。
     lock = os.open(str(home), os.O_RDONLY)
     created = []
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        config = config_path(home)
         if hashlib.sha256(config_bytes(config)).hexdigest() != data["digest"]:
             raise AuthError("远端配置刚刚发生变化，请重新查看认证状态后重试。")
         generation = data["generation"]
@@ -153,7 +190,12 @@ if __name__ == "__main__":
     try:
         home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
         payload = json.load(sys.stdin)
-        result = inspect(home, payload) if payload["action"] == "inspect" else apply(home, payload)
+        if payload["action"] == "inspect":
+            result = inspect(home, payload)
+        elif payload["action"] == "apply":
+            result = apply(home, payload)
+        else:
+            raise AuthError("未知的远端认证操作。")
         print(json.dumps(result))
     except AuthError as error:
         print(json.dumps({"error": str(error)}))

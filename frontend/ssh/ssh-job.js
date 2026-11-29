@@ -2,7 +2,8 @@
 // 任务进度：轮询 /api/ssh/job，渲染执行日志、确认或密码提示，以及完成后的连接信息。
 (() => {
   const $ = SSH.$;
-  const STATES = {idle: "空闲", running: "运行中", waiting: "等待操作", done: "成功", failed: "失败", cancelled: "已取消"};
+  const STATES = {idle: "空闲", running: "运行中", waiting: "等待操作", done: "成功", failed: "失败",
+    cancelled: "已取消", interrupted: "关闭中断，结果待核对"};
   const PREFIX = {step: "[执行]", ok: "[成功]", warn: "[提示]", fail: "[失败]", ask: "[确认]"};
   const isActive = state => state === "running" || state === "waiting";
   let job = null, lastSeq = 0, promptId = null, timer = null;

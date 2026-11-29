@@ -143,6 +143,14 @@ SSH 私钥、`known_hosts` 与用户 SSH `config` 仍保留在 `%USERPROFILE%\.s
 
 删除实例时，第三种方式默认先通过 SSH 撤销该实例在远端账户 `~/.ssh/authorized_keys` 中绑定的公钥，再清理本地记录、隧道与别名。撤销需要实例在线，失败时保留记录供重试。取消勾选「同时撤销」可离线清理本机。使用同一把密钥登录同一远端账户的其他客户端也会受撤销影响。旧版已删除记录留下的授权无法自动认领，可对照公钥指纹在服务器上核对。
 
+### 远端 Codex 的第三方 API Key
+
+新建或克隆实例时可选择「API Key」。已有实例可从卡片的「Codex 认证」切换。填写服务商的 Base URL 和 API Key，模型仍可在 Codex 中选择。端点需支持 Responses API。
+
+保存时会读取模型目录。服务商提供 Codex 原生目录时，由实例上的 CLI 校验其格式。密钥从本机通过 SSH 标准输入传到实例，实例通过认证请求头访问填写的服务商端点。
+
+Toolkit 更新远端认证时只写入当前用户的 Codex 配置目录。如果 `config.toml` 链接到该目录之外，操作会停止并提示核对链接。
+
 ## 浏览器扩展
 
 扩展位于 `grab\extension\`，用于在已登录 AutoDL 的标签页中执行**只读**查询。
@@ -218,7 +226,7 @@ Transition was aborted because of invalid state. ViewTransition opt-in disabled
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-本次 Windows 基线共 181 项测试，176 项通过，5 项需要 Linux/macOS 的 POSIX Bash 环境。
+Windows 基线（已安装 Git Bash）共 205 项测试，200 项通过，5 项远程代理配置测试需要 Linux/macOS 的 POSIX Bash 环境。公钥回归测试通过本机回环 SSH 执行随项目分发的脚本，用一次性账户和密钥验证密码部署、OpenSSH 公钥登录及删除后的认证拒绝。
 
 测试覆盖：
 

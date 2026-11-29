@@ -1,4 +1,5 @@
 """本地 Clash 检查、远程代理探测，以及后台 SSH 反向隧道的启动、停止和状态。"""
+import hashlib
 import os
 import re
 import subprocess
@@ -10,7 +11,7 @@ from . import config as cfg
 from .config import Failure
 from .identity import key_path
 from .proc import require_tools, run, run_ssh, tail
-from .store import safe_name
+from .store import load_instances, safe_name
 
 # 从启动隧道到远程代理可用的总时间预算（秒）。单次探测另有上限，
 # 避免 10 次「等待 + 45 秒探测」把启动拖到近 8 分钟。
@@ -225,51 +226,63 @@ def remote_port_open(instance, timeout=15):
     return PortProbe(PortState.UNKNOWN, detail)
 
 
+def _endpoint_tag(user, host, ssh_port, proxy_port):
+    endpoint = f"{user}@{host.casefold()}:{int(ssh_port)}/{int(proxy_port)}"
+    return hashlib.sha256(endpoint.encode("utf-8")).hexdigest()[:32]
+
+
 def _paths(instance):
-    safe = safe_name(instance)
-    return {"pid": cfg.TUNNEL_DIR / f"{safe}.pid", "log": cfg.LOG_DIR / f"tunnel-{safe}.log",
-            "stdout": cfg.LOG_DIR / f"tunnel-{safe}.stdout.log", "stderr": cfg.LOG_DIR / f"tunnel-{safe}.stderr.log"}
+    # 名称区分同地址的实例记录。连接摘要使孤儿清理也能从 SSH 参数核对端点。
+    label = hashlib.sha256(instance.name.casefold().encode("utf-8")).hexdigest()[:32]
+    endpoint = _endpoint_tag(instance.user, instance.host, instance.port, instance.proxy_port)
+    stem = f"v2.{label}.{endpoint}-{int(instance.port)}"
+    return {"pid": cfg.TUNNEL_DIR / f"{stem}.pid", "log": cfg.LOG_DIR / f"tunnel-{stem}.log",
+            "stdout": cfg.LOG_DIR / f"tunnel-{stem}.stdout.log", "stderr": cfg.LOG_DIR / f"tunnel-{stem}.stderr.log"}
+
+
+def _legacy_pid(instance):
+    return cfg.TUNNEL_DIR / f"{safe_name(instance)}.pid"
 
 
 def _pid_identity(pid_file):
-    # 旧 PID 文件只有一行；使用其他密钥时另存文件名，孤儿清理仍须精确核对 -i。
+    # 新记录包含进程创建时间；两代格式的最后一行均可保存非默认私钥的文件名。
     lines = pid_file.read_text(encoding="utf-8", errors="replace").splitlines()
-    if len(lines) not in (1, 2) or not lines[0].strip().isdigit():
-        return None
+    created = None
     try:
+        if pid_file.name.startswith("v2."):
+            created = float(lines.pop(1))
+            if not 0 < created < float("inf"):
+                return None
+        if len(lines) not in (1, 2) or not re.fullmatch(r"[0-9]+", lines[0].strip()):
+            return None
         identity = key_path(lines[1]) if len(lines) == 2 else cfg.KEY_PATH
-    except Failure:
+        return int(lines[0].strip()), identity, created
+    except (IndexError, ValueError, Failure):
         return None
-    return int(lines[0].strip()), identity
+
+
+def _instance_records(instance):
+    """返回当前实例的记录。旧记录须先核对进程才能确定归属。"""
+    pid_file = _paths(instance)["pid"]
+    if pid_file.is_file():
+        yield pid_file, _managed_process(pid_file, instance)
+    legacy = _legacy_pid(instance)
+    if len(legacy.name) > 255 or not legacy.is_file():
+        return
+    process = _managed_process(legacy, instance)
+    if process is None:
+        return
+    # 如果两个旧名称映射到相同的日志和连接，命令行也无法区分它们。
+    for other in load_instances():
+        if (other.name.casefold() != instance.name.casefold() and _legacy_pid(other) == legacy
+                and other.user == instance.user and other.same_address(instance.host, instance.port)
+                and other.proxy_port == instance.proxy_port):
+            raise Failure("旧版隧道记录对应多个同地址实例，无法确定进程归属。")
+    yield legacy, process
 
 
 def _owned_process(instance):
-    """读取 PID 文件；只有进程确实是指向该实例代理端口的 ssh 时才返回 psutil.Process。"""
-    import psutil
-
-    pid_file = _paths(instance)["pid"]
-    if not pid_file.exists():
-        return None
-    saved = _pid_identity(pid_file)
-    if not saved:
-        return None
-    try:
-        process = psutil.Process(saved[0])
-        arguments = process.cmdline()
-        command_line = " ".join(arguments).casefold()
-        port = int(instance.proxy_port)
-        forward_tail = f"{port}:127.0.0.1:{port}".casefold()
-        has_forward = any(
-            argument.casefold() == "-r" and index + 1 < len(arguments)
-            and forward_tail in arguments[index + 1].casefold()
-            for index, argument in enumerate(arguments)
-        )
-        if (process.name().casefold() in ("ssh.exe", "ssh") and instance.target.casefold() in command_line
-                and has_forward):
-            return process
-    except (psutil.NoSuchProcess, psutil.ZombieProcess):
-        return None
-    return None
+    return next((process for _, process in _instance_records(instance) if process is not None), None)
 
 
 def tunnel_status(instance):
@@ -282,31 +295,47 @@ def tunnel_status(instance):
 
 def stop_tunnel(instance, reporter):
     """停止本工具创建的隧道。只终止身份可验证的进程；失败时保留 PID 以便重试。"""
-    import psutil
-
-    pid_file = _paths(instance)["pid"]
-    if not pid_file.exists():
-        return False
-
     try:
-        process = _owned_process(instance)
+        records = list(_instance_records(instance))
     except Exception as error:
         reporter.warn(f"无法验证隧道进程身份，未执行终止操作并保留 PID 记录：{error}")
         return False
+    stopped = False
+    for pid_file, process in records:
+        if _stop_instance_record(pid_file, process, reporter):
+            stopped = True
+    return stopped and all(not pid_file.exists() for pid_file, _ in records)
+
+
+def _terminate_verified_process(process):
+    import psutil
+
+    process.terminate()
+    try:
+        process.wait(timeout=5)
+    except psutil.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5)
+
+
+def _stop_instance_record(pid_file, process, reporter):
+    import psutil
 
     if process is None:
+        try:
+            if _orphan_process(pid_file) is not None:
+                reporter.warn("此 PID 记录对应另一条受管连接，已保留其隧道和记录。")
+                return False
+        except Exception as error:
+            reporter.warn(f"无法验证隧道进程身份，已保留 PID 记录：{error}")
+            return False
         # PID 已过期、格式错误或已被其他进程复用；绝不终止身份不匹配的进程。
         pid_file.unlink(missing_ok=True)
         reporter.info("已清理过期或不匹配的隧道 PID 记录；未终止其他进程。")
         return False
 
     try:
-        process.terminate()
-        try:
-            process.wait(timeout=5)
-        except psutil.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=5)
+        _terminate_verified_process(process)
         pid_file.unlink(missing_ok=True)
         reporter.ok("已停止该实例之前启动的 SSH 隧道进程。")
         return True
@@ -411,6 +440,8 @@ def _wait_for_closed_port(instance, reporter, port):
 
 def start_reverse_tunnel(instance, reporter):
     """建立或复用代理，并标明本地是否有对应的受管隧道。"""
+    import psutil
+
     port = int(instance.proxy_port)
     reporter.step(f"检查 AutoDL 端口 {port} 是否已经能通过代理访问 ChatGPT")
     probe = test_remote_proxy(instance)
@@ -428,7 +459,7 @@ def start_reverse_tunnel(instance, reporter):
         raise Failure(f"{error} 原有本地隧道未被停止或清理。") from None
     stop_tunnel(instance, reporter)
     paths = _paths(instance)
-    if paths["pid"].exists():
+    if next(_instance_records(instance), None) is not None:
         raise Failure("之前的 SSH 隧道进程未能安全停止，已取消重复启动。请检查本地隧道日志或重启工具后重试。")
 
     reporter.step(f"启动 SSH 反向隧道（本地 Clash {port} -> 远程 127.0.0.1:{port}）")
@@ -448,7 +479,13 @@ def start_reverse_tunnel(instance, reporter):
     temp_pid = paths["pid"].with_suffix(".pid.tmp")
     try:
         # 先记录 PID，确保工具崩溃或用户取消时仍可识别并清理该进程。
-        record = str(process.pid)
+        try:
+            created = psutil.Process(process.pid).create_time()
+        except psutil.NoSuchProcess:
+            raise _tunnel_failure(port, _details(paths)) from None
+        except (OSError, psutil.Error) as error:
+            raise Failure(f"无法登记 SSH 进程的创建时间：{error}") from None
+        record = f"{process.pid}\n{created}"
         if instance.identity_path != cfg.KEY_PATH:
             record += "\n" + instance.key_name
         temp_pid.write_text(record, encoding="utf-8")
@@ -492,15 +529,18 @@ def start_reverse_tunnel(instance, reporter):
             stopped = _terminate_child(process)
             if stopped:
                 paths["pid"].unlink(missing_ok=True)
-            else:
+            elif paths["pid"].is_file():
                 reporter.warn(f"未能确认 SSH 隧道进程已退出，保留 PID 文件以便安全重试：{paths['pid']}")
+            else:
+                reporter.warn(f"未能登记或确认 SSH 进程 {process.pid} 已退出，请核对本地隧道日志：{paths['log']}")
 
 
-def _orphan_signature(pid_file):
-    """从 PID 文件名还原完整 safe 名称和 SSH 端口（safe_name 末尾固定为 -端口）。"""
-    stem = pid_file.name[:-4] if pid_file.name.endswith(".pid") else pid_file.name
-    safe, _, port = stem.rpartition("-")
-    if not safe or not port.isdigit():
+def _pid_signature(pid_file):
+    """两代文件名都以 SSH 端口结尾。旧 safe_name 不包含点号。"""
+    stem = pid_file.stem
+    prefix, _, port = stem.rpartition("-")
+    if (not re.fullmatch(r"[A-Za-z0-9_-]+|v2\.[0-9a-f]{32}\.[0-9a-f]{32}", prefix)
+            or not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535):
         return None
     return stem, int(port)
 
@@ -509,63 +549,100 @@ def _same_path(value, expected):
     return os.path.normcase(os.path.abspath(value)) == os.path.normcase(os.path.abspath(str(expected)))
 
 
-def _orphan_process(pid_file):
-    """校验没有实例记录的 PID 文件仍指向管理器启动的反向隧道。
-
-    PID 文件名末尾是 SSH 端口，不是代理端口，因此从进程命令行读取 `-p` 和
-    `-R`；同时要求 `-i` 是本工具的身份文件、`-E` 是本工具为该实例写的日志，
-    避免 PID 被其他 SSH 隧道复用时误杀。
-    """
+def _managed_process(pid_file, instance=None):
+    """按启动时的独立参数核对身份，包括旧版 PID 和日志位置。"""
     import psutil
 
     try:
         saved = _pid_identity(pid_file)
         if not saved:
             return None
-        signature = _orphan_signature(pid_file)
+        signature = _pid_signature(pid_file)
         if signature is None:
             return None
         safe, ssh_port = signature
-        process = psutil.Process(saved[0])
+        pid, saved_identity, created = saved
+        process = psutil.Process(pid)
+        if created is not None and process.create_time() != created:
+            return None
         arguments = process.cmdline()
         if process.name().casefold() not in ("ssh.exe", "ssh"):
             return None
-        if "-N" not in arguments or "-T" not in arguments:
-            return None
-
-        def values(flag):
-            return [arguments[index + 1] for index, argument in enumerate(arguments)
-                    if argument.casefold() == flag and index + 1 < len(arguments)]
-
-        options = {value.casefold() for value in values("-o")}
-        if not {"identitiesonly=yes", "batchmode=yes", "exitonforwardfailure=yes"} <= options:
-            return None
-        if not any(_same_path(value, saved[1]) for value in values("-i")):
-            return None
-        expected_logs = (cfg.LOG_DIR / f"tunnel-{safe}.log", cfg.APP_ROOT / "logs" / f"tunnel-{safe}.log")
-        if not any(_same_path(value, expected) for value in values("-e") for expected in expected_logs):
-            return None
-        if not any(value.isdigit() and int(value) == ssh_port for value in values("-p")):
-            return None
-        if not any(re.fullmatch(r"127\.0\.0\.1:\d{1,5}:127\.0\.0\.1:\d{1,5}", value.casefold())
-                   for value in values("-r")):
-            return None
         if not arguments or not re.fullmatch(r"[A-Za-z0-9._-]+@[A-Za-z0-9.-]+", arguments[-1]):
             return None
+        user, host = arguments[-1].split("@")
+        switches = set()
+        fields = {"-i": [], "-E": [], "-p": [], "-R": [], "-o": []}
+        args = iter(arguments[1:-1])
+        for flag in args:
+            if flag in ("-N", "-T"):
+                switches.add(flag)
+            elif flag in fields:
+                value = next(args, None)
+                if not value:
+                    return None
+                fields[flag].append(value)
+            else:
+                return None
+        if switches != {"-N", "-T"} or any(len(fields[f]) != 1 for f in ("-i", "-E", "-p", "-R")):
+            return None
+        options = {value.casefold() for value in fields["-o"]}
+        required = {"identitiesonly=yes", "batchmode=yes", "exitonforwardfailure=yes"}
+        allowed = required | {"serveraliveinterval=30", "serveralivecountmax=3", "stricthostkeychecking=accept-new"}
+        if not required <= options <= allowed:
+            return None
+        identity, log = fields["-i"][0], fields["-E"][0]
+        if not os.path.isabs(identity) or not _same_path(identity, saved_identity):
+            return None
+        expected_logs = (cfg.LOG_DIR / f"tunnel-{safe}.log", cfg.APP_ROOT / "logs" / f"tunnel-{safe}.log")
+        if not os.path.isabs(log) or not any(_same_path(log, expected) for expected in expected_logs):
+            return None
+        if fields["-p"] != [str(ssh_port)]:
+            return None
+        forward = re.fullmatch(r"127\.0\.0\.1:([1-9]\d{0,4}):127\.0\.0\.1:\1", fields["-R"][0])
+        if not forward or int(forward[1]) > 65535:
+            return None
+        proxy_port = int(forward[1])
+        if instance and (user != instance.user or not instance.same_address(host, ssh_port)
+                         or proxy_port != instance.proxy_port):
+            return None
+        if safe.startswith("v2."):
+            endpoint = _endpoint_tag(user, host, ssh_port, proxy_port)
+            if not safe.endswith(f".{endpoint}-{ssh_port}"):
+                raise Failure("隧道 PID 记录与进程的连接信息不符。")
         return process
     except (psutil.NoSuchProcess, psutil.ZombieProcess):
         return None
+
+
+def _orphan_process(pid_file):
+    return _managed_process(pid_file)
+
+
+def _orphan_pid_files(instances):
+    known = set()
+    legacy = {}
+    for item in instances:
+        known.add(_paths(item)["pid"])
+        legacy.setdefault(_legacy_pid(item), []).append(item)
+    for pid_file in sorted(cfg.TUNNEL_DIR.glob("*.pid")):
+        if pid_file in known:
+            continue
+        try:
+            if any(_managed_process(pid_file, item) is not None for item in legacy.get(pid_file, ())):
+                continue
+        except Exception:
+            # 无法读取旧进程详情时，它仍可能属于已保存的实例。
+            continue
+        yield pid_file
 
 
 def list_orphans(instances):
     """列出 PID 文件仍在、但已经没有实例记录可以管理的隧道。"""
     if not cfg.TUNNEL_DIR.exists():
         return []
-    known = {_paths(item)["pid"].name for item in instances}
     orphans = []
-    for pid_file in sorted(cfg.TUNNEL_DIR.glob("*.pid")):
-        if pid_file.name in known:
-            continue
+    for pid_file in _orphan_pid_files(instances):
         try:
             process = _orphan_process(pid_file)
         except Exception:
@@ -583,12 +660,9 @@ def stop_orphans(instances, reporter):
     if not cfg.TUNNEL_DIR.exists():
         reporter.info("没有需要停止的孤儿隧道进程。")
         return 0
-    known = {_paths(item)["pid"].name for item in instances}
     stopped = 0
     cleaned = 0
-    for pid_file in sorted(cfg.TUNNEL_DIR.glob("*.pid")):
-        if pid_file.name in known:
-            continue
+    for pid_file in _orphan_pid_files(instances):
         try:
             process = _orphan_process(pid_file)
         except Exception as error:
@@ -600,12 +674,7 @@ def stop_orphans(instances, reporter):
             reporter.info(f"已清理过期或身份不匹配的 PID 记录：{pid_file.name}")
             continue
         try:
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except psutil.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=5)
+            _terminate_verified_process(process)
             pid_file.unlink(missing_ok=True)
             stopped += 1
             reporter.ok(f"已停止孤儿隧道进程 {process.pid}（{pid_file.name}）。")

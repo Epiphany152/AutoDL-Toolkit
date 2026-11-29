@@ -107,12 +107,46 @@ def connect(instance, password=None):
 
 
 def edit_authorization(client, action, public):
-    script = Path(__file__).with_name("remote_keys.py").read_text(encoding="utf-8")
-    command = shlex.join(["python3", "-c", script, action, public])
-    _, stdout, _ = client.exec_command(command, timeout=30)
-    output = stdout.read().splitlines()
-    if stdout.channel.recv_exit_status() or b"AUTODL_AUTHORIZED_KEYS_OK" not in output:
-        raise Failure("更新服务器 authorized_keys 失败，请检查远端 Python 3、文件权限和 SSH 配置。")
+    if action not in ("add", "remove") or not isinstance(public, str) or not re.fullmatch(
+            r"(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)) [A-Za-z0-9+/]+=*", public):
+        raise Failure("实例的 SSH 公钥格式无效，请重新核对绑定的密钥。")
+    operation = "部署" if action == "add" else "撤销"
+    # Normalize line endings even when Git checks out the local script as CRLF.
+    script = Path(__file__).with_name("remote_keys.sh").read_text(encoding="ascii").encode("ascii")
+    command = shlex.join(["/bin/sh", "-s", "--", action, public]) + " 2>&1"
+    try:
+        stdin, stdout, _ = client.exec_command(command, timeout=30)
+        with stdout.channel:
+            with stdin:
+                stdin.write(script)
+            output = stdout.read()
+            code = stdout.channel.recv_exit_status()
+    except TimeoutError:
+        raise Failure(f"{operation} SSH 公钥时等待服务器超时，请检查连接后重试。") from None
+    except (OSError, EOFError, paramiko_module().SSHException):
+        raise Failure(f"{operation} SSH 公钥时 SSH 通道中断，请重新连接后重试。") from None
+    if code == 0 and b"AUTODL_AUTHORIZED_KEYS_OK" in output.splitlines():
+        return
+
+    # Remote shell output may contain account data. Only display known diagnostics.
+    reason = f"远端脚本未确认完成（退出码 {code}）"
+    for marker, detail in (
+        (b"Read-only file system", "授权文件所在的文件系统为只读"),
+        (b"No space left on device", "服务器空间不足"),
+        (b"Disk quota exceeded", "服务器磁盘配额已用尽"),
+        (b"Permission denied", "登录用户没有相应的文件权限"),
+        (b"Operation not permitted", "服务器禁止修改该文件或其权限"),
+        (b": not found", "服务器缺少处理授权文件的系统命令"),
+        (b"AUTODL_KEYS_ERROR directory", "请检查 ~/.ssh 的所有者、权限及符号链接"),
+        (b"AUTODL_KEYS_ERROR file", "授权文件必须是登录用户拥有的普通文件，且不能是符号链接或多重硬链接"),
+        (b"AUTODL_KEYS_ERROR busy", "无法取得公钥写入锁，请确认其他更新已经结束后重试"),
+        (b"AUTODL_KEYS_ERROR changed", "授权文件已被其他进程修改，请重试"),
+        (b"AUTODL_KEYS_ERROR replace", "服务器无法替换现有授权文件"),
+    ):
+        if marker in output:
+            reason = detail
+            break
+    raise Failure(f"{operation} SSH 公钥失败（~/.ssh/authorized_keys）：{reason}。")
 
 
 def revoke_public_key(instance, public, *, verify_denied=False):
