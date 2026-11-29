@@ -107,22 +107,36 @@ class Job(Reporter):
                     "last_seq": self.seq, "result": self.result, "error": self.error,
                     "started_at": self.started_at, "finished_at": self.finished_at}
 
+    def record_interruption(self):
+        with self._cond:
+            if self.state in ACTIVE:
+                self.state = "interrupted"
+                self.warn("服务关闭前未能确认当前 SSH 步骤已经结束。请重新启动后核对远端配置和本次启动日志。")
+
 
 class JobManager:
     def __init__(self):
         self._lock = threading.Lock()
+        self._closing = False
+        self._worker = None
         self.current = None
 
     @property
     def busy(self):
-        return self._lock.locked() or (self.current is not None and self.current.state in ACTIVE)
+        return self._closing or self._lock.locked() or self._working()
+
+    def _working(self):
+        return ((self._worker is not None and self._worker.is_alive())
+                or (self.current is not None and self.current.state in ACTIVE))
 
     @contextmanager
     def while_idle(self):
         if not self._lock.acquire(blocking=False):
             raise Failure("其他 SSH 操作正在执行，请稍后重试。")
         try:
-            if self.current is not None and self.current.state in ACTIVE:
+            if self._closing:
+                raise Failure("服务正在关闭，已停止接受 SSH 操作。")
+            if self._working():
                 raise Failure("已有任务正在执行，请等待完成或先取消。")
             yield
         finally:
@@ -131,33 +145,59 @@ class JobManager:
     def start(self, kind, title, target, *args):
         with self.while_idle():
             job = Job(kind, title)
+            worker = threading.Thread(target=self._run, args=(job, target, args), name=f"ssh-job-{job.id}",
+                                      daemon=True)
+            previous = self.current
             self.current = job  # 新任务替换旧任务，旧任务里的一次性验证码随之丢弃
-        threading.Thread(target=self._run, args=(job, target, args), name=f"ssh-job-{job.id}", daemon=True).start()
+            try:
+                worker.start()
+            except RuntimeError:
+                self.current = previous
+                raise
+            self._worker = worker
         return job
+
+    def open(self):
+        with self._lock:
+            self._closing = False
+
+    def shutdown(self, grace=90):
+        with self._lock:
+            self._closing = True
+            worker, job = self._worker, self.current
+            if not worker or not worker.is_alive():
+                return
+            job.cancel()
+        job.info("服务正在关闭，已请求取消 SSH 任务。")
+        worker.join(grace)
+        if worker.is_alive():
+            job.record_interruption()
 
     @staticmethod
     def _run(job, target, args):
         job.log_only(f"===== 开始任务：{job.title} =====")
+        outcome = "failed"
         try:
+            job.check_cancel()
             target(job, *args)
-            job.state = "done"
+            outcome = "done"
         except Cancelled:
             job.warn("任务已取消。已经启动的隧道或已写入的配置不会回滚。")
-            job.state = "cancelled"
+            outcome = "cancelled"
         except Failure as error:
             job.error = str(error)
             job.fail(str(error))
             job.detail(f"日志位置：{SESSION_LOG.path}")
-            job.state = "failed"
         except Exception as error:  # 意外错误也要结束任务，并把堆栈写入日志
             job.error = f"意外错误：{type(error).__name__}: {error}"
             job.fail(job.error)
             job.log_only(traceback.format_exc())
             job.detail(f"日志位置：{SESSION_LOG.path}")
-            job.state = "failed"
         finally:
-            job.log_only(f"===== 结束任务：{job.title}（{job.state}）=====")
-            job.finished_at = datetime.now().isoformat(timespec="seconds")
+            with job._cond:
+                job.state = outcome
+                job.log_only(f"===== 结束任务：{job.title}（{outcome}）=====")
+                job.finished_at = datetime.now().isoformat(timespec="seconds")
 
 
 JOBS = JobManager()

@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -121,6 +122,15 @@ class StoreTests(TempPaths):
 
 
 class SshConfigTests(TempPaths):
+    def test_interrupted_write_preserves_original_config_and_cleans_temp(self):
+        config.SSH_CONFIG.parent.mkdir(parents=True)
+        original = b"Host personal\r\n    # \xff\r\n"
+        config.SSH_CONFIG.write_bytes(original)
+        with patch.object(sshconfig.os, "fsync", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            sshconfig._write("replacement")
+        self.assertEqual(config.SSH_CONFIG.read_bytes(), original)
+        self.assertEqual(list(config.SSH_CONFIG.parent.iterdir()), [config.SSH_CONFIG])
+
     def test_update_keeps_user_content_and_single_block(self):
         config.SSH_CONFIG.parent.mkdir(parents=True)
         config.SSH_CONFIG.write_text("Host mine\n    HostName example.org\n", encoding="utf-8")
@@ -184,7 +194,7 @@ class RemoteScriptTests(unittest.TestCase):
 
     def test_remote_script_has_download_progress_wrapper(self):
         script = codex.REMOTE_INIT.read_text(encoding="utf-8").replace("\r\n", "\n")
-        for marker in ("CODEX_PROGRESS", "codex-progress-bin", "__REAL_CURL__",
+        for marker in ("CODEX_PROGRESS", "codex-progress-bin", "AUTODL_INSTALL_CURL",
                        "trap cleanup EXIT", "command -v curl"):
             self.assertIn(marker, script)
         self.assertNotIn("已等待", script)
@@ -316,6 +326,8 @@ class RemoteProxyConfigTests(unittest.TestCase):
             'export HTTPS_PROXY="http://custom-proxy.example:8080"\n',
             encoding="utf-8",
         )
+        for name in (".bashrc.new", ".profile.new"):
+            (home / name).write_bytes(b"user-owned")
 
         probe = socket.socket()
         probe.bind(("127.0.0.1", 0))
@@ -369,6 +381,8 @@ class RemoteProxyConfigTests(unittest.TestCase):
 
     def test_legacy_exports_are_migrated_and_codex_path_preserved(self):
         home, port, result, shell = self._run_remote_init(port_open=False)
+        for name in (".bashrc.new", ".profile.new"):
+            self.assertEqual((home / name).read_bytes(), b"user-owned")
         bashrc = (home / ".bashrc").read_text(encoding="utf-8")
         profile = (home / ".profile").read_text(encoding="utf-8")
         for content in (self._outside_proxy_block(bashrc), self._outside_proxy_block(profile)):
@@ -453,11 +467,22 @@ class RemoteProxyConfigTests(unittest.TestCase):
 
 class TunnelLifecycleTests(TempPaths):
     class FakeProcess:
-        pid = 45678
+        started_at = 1700000000.125
 
-        def __init__(self):
+        def __init__(self, arguments=None, pid=45678):
+            self.arguments = arguments
+            self.pid = pid
             self.returncode = None
             self.terminated = False
+
+        def cmdline(self):
+            return self.arguments
+
+        def name(self):
+            return "ssh.exe"
+
+        def create_time(self):
+            return self.started_at
 
         def poll(self):
             return self.returncode
@@ -475,6 +500,176 @@ class TunnelLifecycleTests(TempPaths):
     def setUp(self):
         super().setUp()
         self.instance = store.new_instance("root", "connect.example.com", 23456, "test")
+        self.enterContext(patch("psutil.Process", return_value=self.FakeProcess()))
+
+    def mock_launches(self, count):
+        import psutil
+        processes = {}
+
+        def launch(arguments, paths):
+            pid = 45678 + len(processes)
+            processes[pid] = self.FakeProcess(arguments, pid)
+            return processes[pid]
+
+        def lookup(pid):
+            if pid not in processes or processes[pid].poll() is not None:
+                raise psutil.NoSuchProcess(pid)
+            return processes[pid]
+
+        probes = [tunnel.ProxyProbe(tunnel.ProxyState.PROXY_ENDPOINT_UNREACHABLE),
+                  tunnel.ProxyProbe(tunnel.ProxyState.HEALTHY)]
+        self.enterContext(patch.object(tunnel, "test_remote_proxy", side_effect=probes * count))
+        self.enterContext(patch.object(tunnel, "remote_port_open", return_value=tunnel.PortProbe(tunnel.PortState.CLOSED)))
+        self.enterContext(patch.object(tunnel, "require_tools", return_value={"ssh": "ssh.exe"}))
+        self.enterContext(patch.object(tunnel, "_launch", side_effect=launch))
+        self.enterContext(patch.object(tunnel.time, "sleep"))
+        self.enterContext(patch("psutil.Process", side_effect=lookup))
+        return processes
+
+    def use_legacy_record(self, instance, processes):
+        current = tunnel._paths(instance)["pid"]
+        legacy = config.TUNNEL_DIR / (store.safe_name(instance) + ".pid")
+        pid, _, *key = current.read_text(encoding="utf-8").splitlines()
+        legacy.write_text("\n".join([pid, *key]), encoding="utf-8")
+        current.unlink()
+        arguments = processes[int(pid)].arguments
+        arguments[arguments.index("-E") + 1] = str(config.APP_ROOT / "logs" / f"tunnel-{legacy.stem}.log")
+        return legacy
+
+    def test_hostname_case_reuses_and_stops_the_original_tunnel(self):
+        processes = self.mock_launches(1)
+        original = store.new_instance("Lab", "GPU.Example.Invalid", 2222)
+        refreshed = store.new_instance("Lab", "gpu.example.invalid", 2222)
+        tunnel.start_reverse_tunnel(original, Reporter())
+        self.assertEqual(tunnel._paths(original), tunnel._paths(refreshed))
+        self.assertEqual(tunnel.tunnel_status(refreshed), {"running": True, "pid": 45678})
+        with patch.object(tunnel, "test_remote_proxy", return_value=tunnel.ProxyProbe(tunnel.ProxyState.HEALTHY)):
+            self.assertEqual(tunnel.start_reverse_tunnel(refreshed, Reporter()), "managed")
+        self.assertFalse(tunnel.stop_tunnel(replace(refreshed, user="lab"), Reporter()))
+        self.assertFalse(processes[45678].terminated)
+        self.assertTrue(tunnel.stop_tunnel(refreshed, Reporter()))
+        self.assertTrue(processes[45678].terminated)
+        self.assertFalse(tunnel.tunnel_status(original)["running"])
+
+    def test_colliding_labels_have_independent_processes_and_logs(self):
+        processes = self.mock_launches(2)
+        first = store.new_instance("root", "a.example.invalid", 2222, "训练")
+        second = store.new_instance("root", "b.example.invalid", 2222, "推理")
+        self.assertEqual(store.safe_name(first), store.safe_name(second))
+        paths = tunnel._paths(first)
+        for other in (second, replace(first, name=second.name), replace(first, proxy_port=7898)):
+            self.assertTrue(set(paths.values()).isdisjoint(tunnel._paths(other).values()))
+        for item in (first, second):
+            self.assertEqual(tunnel.start_reverse_tunnel(item, Reporter()), "managed")
+        self.assertEqual(tunnel.tunnel_status(first)["pid"], 45678)
+        self.assertEqual(tunnel.tunnel_status(second)["pid"], 45679)
+        self.assertTrue(tunnel.stop_tunnel(first, Reporter()))
+        self.assertTrue(processes[45678].terminated)
+        self.assertFalse(processes[45679].terminated)
+        self.assertTrue(tunnel._paths(second)["pid"].exists())
+        self.assertEqual(tunnel.list_orphans([second]), [])
+        self.assertEqual(tunnel.stop_orphans([], Reporter()), 1)
+        self.assertTrue(processes[45679].terminated)
+
+    def test_legacy_collision_allows_new_launch_and_orphan_cleanup_of_only_the_old_owner(self):
+        processes = self.mock_launches(2)
+        owner = store.new_instance("root", "OLD.example.invalid", 2222, "训练")
+        other = store.new_instance("root", "new.example.invalid", 2222, "推理")
+        owner.key_name = "previous key"
+        config.LOG_DIR = Path(self.temp.name) / "current logs"
+        tunnel.start_reverse_tunnel(owner, Reporter())
+        legacy = self.use_legacy_record(owner, processes)
+        owner.host = owner.host.lower()
+        self.assertEqual(tunnel.tunnel_status(owner)["pid"], 45678)
+        self.assertFalse(tunnel.stop_tunnel(other, Reporter()))
+        self.assertTrue(legacy.exists())
+        self.assertEqual(tunnel.start_reverse_tunnel(other, Reporter()), "managed")
+        self.assertEqual(tunnel.list_orphans([owner, other]), [])
+        self.assertEqual(tunnel.stop_orphans(iter([owner, other]), Reporter()), 0)
+        self.assertEqual(tunnel.list_orphans([other]), [{"name": legacy.name, "pid": 45678, "running": True}])
+        self.assertEqual(tunnel.stop_orphans([other], Reporter()), 1)
+        self.assertTrue(processes[45678].terminated)
+        self.assertFalse(processes[45679].terminated)
+        self.assertTrue(tunnel.stop_tunnel(other, Reporter()))
+
+    def test_ambiguous_legacy_owner_is_preserved_until_it_can_be_identified(self):
+        processes = self.mock_launches(1)
+        owner = replace(self.instance, name="训练")
+        other = replace(owner, name="推理")
+        tunnel.start_reverse_tunnel(owner, Reporter())
+        legacy = self.use_legacy_record(owner, processes)
+        with patch.object(tunnel, "load_instances", return_value=[owner, other]):
+            for item in (owner, other):
+                self.assertIsNone(tunnel.tunnel_status(item)["running"])
+                self.assertFalse(tunnel.stop_tunnel(item, Reporter()))
+            self.assertEqual(tunnel.stop_orphans([owner, other], Reporter()), 0)
+        self.assertTrue(legacy.exists())
+        self.assertFalse(processes[45678].terminated)
+        self.assertTrue(tunnel.stop_tunnel(owner, Reporter()))
+        self.assertFalse(legacy.exists())
+
+    def test_stop_reports_incomplete_when_a_verified_legacy_process_survives(self):
+        import psutil
+        processes = self.mock_launches(1)
+        tunnel.start_reverse_tunnel(self.instance, Reporter())
+        legacy = config.TUNNEL_DIR / (store.safe_name(self.instance) + ".pid")
+        arguments = processes[45678].cmdline().copy()
+        arguments[arguments.index("-E") + 1] = str(config.LOG_DIR / f"tunnel-{legacy.stem}.log")
+        old = self.FakeProcess(arguments, 45679)
+        processes[old.pid] = old
+        legacy.write_text(str(old.pid), encoding="ascii")
+        with patch.object(old, "terminate", side_effect=psutil.AccessDenied(old.pid)):
+            self.assertFalse(tunnel.stop_tunnel(self.instance, Reporter()))
+        self.assertTrue(processes[45678].terminated)
+        self.assertEqual(tunnel.tunnel_status(self.instance)["pid"], old.pid)
+        self.assertTrue(tunnel.stop_tunnel(self.instance, Reporter()))
+
+    def test_orphan_stop_preserves_a_record_whose_endpoint_disagrees_with_the_process(self):
+        processes = self.mock_launches(1)
+        tunnel.start_reverse_tunnel(self.instance, Reporter())
+        proc = processes[45678]
+        proc.arguments[-1] = "root@other.example.invalid"
+        self.assertEqual(tunnel.stop_orphans([], Reporter()), 0)
+        self.assertFalse(proc.terminated)
+        self.assertTrue(tunnel._paths(self.instance)["pid"].exists())
+
+    def test_reused_pid_pointing_at_a_sibling_tunnel_never_terminates_it(self):
+        processes = self.mock_launches(2)
+        first = replace(self.instance, name="训练")
+        second = replace(self.instance, name="推理", host="other.example.invalid")
+        for item in (first, second):
+            tunnel.start_reverse_tunnel(item, Reporter())
+        processes[45678].returncode = 0
+        tunnel._paths(first)["pid"].write_bytes(tunnel._paths(second)["pid"].read_bytes())
+        self.assertFalse(tunnel.stop_tunnel(first, Reporter()))
+        self.assertFalse(processes[45679].terminated)
+        self.assertEqual(tunnel.tunnel_status(second)["pid"], 45679)
+
+    def test_process_must_match_the_recorded_creation_time_even_with_identical_arguments(self):
+        import psutil
+        processes = self.mock_launches(1)
+        tunnel.start_reverse_tunnel(self.instance, Reporter())
+        process = processes[45678]
+        pid_file = tunnel._paths(self.instance)["pid"]
+        with patch.object(process, "create_time", side_effect=psutil.AccessDenied(process.pid)):
+            self.assertIsNone(tunnel.tunnel_status(self.instance)["running"])
+            self.assertFalse(tunnel.stop_tunnel(self.instance, Reporter()))
+            self.assertEqual(tunnel.stop_orphans([], Reporter()), 0)
+            self.assertTrue(pid_file.is_file())
+        process.started_at += 60
+        self.assertFalse(tunnel.tunnel_status(self.instance)["running"])
+        self.assertEqual(tunnel.stop_orphans([], Reporter()), 0)
+        self.assertFalse(process.terminated)
+        self.assertFalse(pid_file.exists())
+
+    def test_new_tunnel_rolls_back_if_its_creation_time_cannot_be_recorded(self):
+        import psutil
+        processes = self.mock_launches(1)
+        with patch.object(self.FakeProcess, "create_time", side_effect=psutil.AccessDenied(45678)):
+            with self.assertRaisesRegex(Failure, "创建时间"):
+                tunnel.start_reverse_tunnel(self.instance, Reporter())
+        self.assertTrue(processes[45678].terminated)
+        self.assertEqual(list(config.TUNNEL_DIR.iterdir()), [])
 
     def test_failed_tunnel_start_rolls_back_process_and_pid_file(self):
         fake = self.FakeProcess()
@@ -493,20 +688,18 @@ class TunnelLifecycleTests(TempPaths):
         self.assertFalse(paths["pid"].with_suffix(".pid.tmp").exists())
 
     def test_owned_process_requires_matching_target_and_reverse_forward(self):
-        paths = tunnel._paths(self.instance)
-        paths["pid"].parent.mkdir(parents=True, exist_ok=True)
-        paths["pid"].write_text("45678", encoding="ascii")
+        paths = self._save_valid_pid()
 
-        class Process:
+        class Process(self.FakeProcess):
             def __init__(self, target):
+                super().__init__()
                 self.target = target
 
             def cmdline(self):
-                return ["ssh.exe", "-N", "-T", "-R", "127.0.0.1:7897:127.0.0.1:7897",
+                return ["ssh.exe", "-N", "-T", "-i", str(config.KEY_PATH), "-E", str(paths["log"]),
+                        "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+                        "-R", "127.0.0.1:7897:127.0.0.1:7897",
                         "-p", "23456", self.target]
-
-            def name(self):
-                return "ssh.exe"
 
         expected = Process("root@connect.example.com")
         with patch("psutil.Process", return_value=expected):
@@ -515,13 +708,13 @@ class TunnelLifecycleTests(TempPaths):
         unrelated = Process("root@other.example.com")
         with patch("psutil.Process", return_value=unrelated):
             self.assertIsNone(tunnel._owned_process(self.instance))
+            self.assertFalse(tunnel.stop_tunnel(self.instance, Reporter()))
+            self.assertTrue(paths["pid"].exists())
 
     def test_stop_tunnel_terminates_only_verified_process(self):
-        paths = tunnel._paths(self.instance)
-        paths["pid"].parent.mkdir(parents=True, exist_ok=True)
-        paths["pid"].write_text("45678", encoding="ascii")
+        paths = self._save_valid_pid()
         fake = self.FakeProcess()
-        with patch.object(tunnel, "_owned_process", return_value=fake):
+        with patch.object(tunnel, "_managed_process", return_value=fake):
             self.assertTrue(tunnel.stop_tunnel(self.instance, Reporter()))
         self.assertTrue(fake.terminated)
         self.assertFalse(paths["pid"].exists())
@@ -555,14 +748,17 @@ class TunnelLifecycleTests(TempPaths):
         paths = tunnel._paths(self.instance)
         paths["pid"].parent.mkdir(parents=True, exist_ok=True)
         paths["pid"].write_text("not-a-pid", encoding="ascii")
-        with patch.object(tunnel, "_owned_process", return_value=None):
-            self.assertFalse(tunnel.stop_tunnel(self.instance, Reporter()))
+        self.assertFalse(tunnel.stop_tunnel(self.instance, Reporter()))
         self.assertFalse(paths["pid"].exists())
 
-    def _save_valid_pid(self):
+    def _save_valid_pid(self, key=None):
         paths = tunnel._paths(self.instance)
         paths["pid"].parent.mkdir(parents=True, exist_ok=True)
-        paths["pid"].write_text("45678", encoding="ascii")
+        record = f"45678\n{self.FakeProcess.started_at}"
+        if key:
+            record += "\n" + key
+        paths["pid"].write_text(record, encoding="utf-8")
+        return paths
 
     @staticmethod
     def _proxy_output(http_status=None, curl_code=0, started=True, ended=True,
@@ -824,9 +1020,8 @@ class TunnelLifecycleTests(TempPaths):
     def test_ssh_failure_timeout_and_unknown_preserve_existing_tunnel_and_pid(self):
         for state in (tunnel.ProxyState.SSH_FAILED, tunnel.ProxyState.SSH_TIMEOUT, tunnel.ProxyState.UNKNOWN):
             with self.subTest(state=state):
-                paths = tunnel._paths(self.instance)
-                paths["pid"].parent.mkdir(parents=True, exist_ok=True)
-                paths["pid"].write_text("45678", encoding="ascii")
+                paths = self._save_valid_pid()
+                before = paths["pid"].read_bytes()
                 probe = tunnel.ProxyProbe(state, detail=f"原始错误：{state.value}")
                 with patch.object(tunnel, "test_remote_proxy", return_value=probe), \
                      patch.object(tunnel, "stop_tunnel") as stop, \
@@ -838,7 +1033,7 @@ class TunnelLifecycleTests(TempPaths):
                 port_probe.assert_not_called()
                 launch.assert_not_called()
                 self.assertTrue(paths["pid"].exists())
-                self.assertEqual(paths["pid"].read_text(encoding="ascii"), "45678")
+                self.assertEqual(paths["pid"].read_bytes(), before)
 
     def test_upstream_http_error_preserves_tunnel_and_aborts_rebuild(self):
         probe = tunnel.ProxyProbe(tunnel.ProxyState.UPSTREAM_HTTP_ERROR, "403", "目标响应已完成")
@@ -961,9 +1156,7 @@ class TunnelLifecycleTests(TempPaths):
         launch.assert_not_called()
 
     def test_recovery_never_terminates_an_unverified_other_ssh_process(self):
-        paths = tunnel._paths(self.instance)
-        paths["pid"].parent.mkdir(parents=True, exist_ok=True)
-        paths["pid"].write_text("45678", encoding="ascii")
+        self._save_valid_pid()
 
         class OtherSshProcess:
             pid = 45678
@@ -1012,23 +1205,11 @@ class TunnelLifecycleTests(TempPaths):
         self.assertTrue(fake.terminated)
 
     def test_orphan_process_requires_full_manager_signature(self):
-        paths = tunnel._paths(self.instance)
-        paths["pid"].parent.mkdir(parents=True, exist_ok=True)
-        paths["pid"].write_text("45678", encoding="ascii")
+        paths = self._save_valid_pid()
         stem = paths["pid"].stem
         log = config.LOG_DIR / f"tunnel-{stem}.log"
 
-        class Process:
-            pid = 45678
-
-            def __init__(self, arguments):
-                self.arguments = arguments
-
-            def cmdline(self):
-                return self.arguments
-
-            def name(self):
-                return "ssh.exe"
+        Process = self.FakeProcess
 
         def command(key=None, log_path=None, port=None):
             return ["ssh.exe", "-N", "-T", "-i", key or str(config.KEY_PATH),
@@ -1036,27 +1217,39 @@ class TunnelLifecycleTests(TempPaths):
                     "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=30",
                     "-o", "ServerAliveCountMax=3", "-o", "StrictHostKeyChecking=accept-new",
                     "-E", log_path or str(log), "-R", "127.0.0.1:7897:127.0.0.1:7897",
-                    "-p", port or str(self.instance.port), "root@a.example.com"]
+                    "-p", port or str(self.instance.port), self.instance.target]
 
         with patch("psutil.Process", return_value=Process(command())):
             self.assertIsNotNone(tunnel._orphan_process(paths["pid"]))
+            self.assertIsNotNone(tunnel._owned_process(self.instance))
         # 任何一项不是本工具启动时的特征，都不能终止该进程。
         for arguments in (command(key=str(config.KEY_PATH) + ".bak"),
                           command(log_path=str(config.LOG_DIR / "tunnel-other.log")),
                           command(port="2222")):
             with patch("psutil.Process", return_value=Process(arguments)):
                 self.assertIsNone(tunnel._orphan_process(paths["pid"]))
+                self.assertIsNone(tunnel._owned_process(self.instance))
+        for flag, value in (("-R", "127.0.0.1:7898:127.0.0.1:7898"),
+                            ("-p", str(self.instance.port) + "0")):
+            arguments = command()
+            arguments[arguments.index(flag) + 1] = value
+            with patch("psutil.Process", return_value=Process(arguments)):
+                self.assertIsNone(tunnel._owned_process(self.instance))
+        for arguments in (command()[:-1] + [self.instance.target + ".other"],
+                          command()[:-1] + ["-i", str(config.KEY_PATH), self.instance.target],
+                          command() + ["command"]):
+            with patch("psutil.Process", return_value=Process(arguments)):
+                self.assertIsNone(tunnel._owned_process(self.instance))
         custom = config.KEY_PATH.parent / "项目 key"
-        paths["pid"].write_text("45678\n" + custom.name, encoding="utf-8")
+        self._save_valid_pid(custom.name)
         with patch("psutil.Process", return_value=Process(command(key=str(custom)))):
             self.assertIsNotNone(tunnel._orphan_process(paths["pid"]))
+            self.assertIsNotNone(tunnel._owned_process(self.instance))
         with patch("psutil.Process", return_value=Process(command())):
             self.assertIsNone(tunnel._orphan_process(paths["pid"]))
 
     def test_orphans_are_listed_and_stopped(self):
-        paths = tunnel._paths(self.instance)
-        paths["pid"].parent.mkdir(parents=True, exist_ok=True)
-        paths["pid"].write_text("45678", encoding="ascii")
+        paths = self._save_valid_pid()
         self.assertEqual(tunnel.list_orphans([self.instance]), [])
         fake = self.FakeProcess()
         with patch.object(tunnel, "_orphan_process", return_value=fake):
@@ -1069,6 +1262,35 @@ class TunnelLifecycleTests(TempPaths):
 
 
 class JobTests(TempPaths):
+    def test_shutdown_drains_worker_and_refuses_new_work(self):
+        manager = JobManager()
+        entered, release = threading.Event(), threading.Event()
+
+        def work(job):
+            entered.set()
+            release.wait(5)
+            job.check_cancel()
+
+        job = manager.start("test", "closing", work)
+        self.assertTrue(entered.wait(2))
+        try:
+            manager.shutdown(grace=0)
+            self.assertTrue(job.cancel_requested)
+            self.assertEqual(job.snapshot()["state"], "interrupted")
+            self.assertIn("核对远端配置", config.SESSION_LOG.read())
+            with self.assertRaisesRegex(Failure, "关闭"):
+                manager.start("test", "late", work)
+            manager.open()
+            with self.assertRaisesRegex(Failure, "已有任务"):
+                manager.start("test", "overlap", work)
+        finally:
+            release.set()
+            manager.shutdown()
+        self.assertEqual(job.state, "cancelled")
+        self.assertTrue(job.finished_at)
+        manager.open()
+        self.assertFalse(manager.busy)
+
     def test_prompts(self):
         job = Job("test", "测试")
         answer_when_asked(job, True)

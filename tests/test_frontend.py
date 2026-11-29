@@ -116,7 +116,12 @@ class AssetResponseTests(unittest.TestCase):
         for asset, marker in (("theme.css", "--brand"), ("base.css", "min-height"),
                               ("components.css", ".card"), ("navigation.css", ".hub-nav")):
             self.assert_asset("/assets/shared/" + asset, marker)
-        transitions = self.assert_asset("/assets/shared/transitions.css", "@view-transition", "navigation: auto",
+        for path in ("/", "/ssh"):
+            _, page = body(path)
+            opt_in = "@view-transition { navigation: auto; }"
+            self.assertEqual(page.count(opt_in), 1, path)
+            self.assertLess(page.index(opt_in), page.index('rel="stylesheet"'))
+        transitions = self.assert_asset("/assets/shared/transitions.css",
                                         "page-content", "nav-active", "to-ssh", "to-grab",
                                         "prefers-reduced-motion")
         self.assertIn("var(--ease-page)", transitions)

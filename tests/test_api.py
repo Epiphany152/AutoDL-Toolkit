@@ -372,6 +372,26 @@ class ApiTests(TempPaths):
                 self.assertEqual(code, 200)
                 self.assertIs(result["stopped"], stopped)
 
+    def test_tunnel_actions_require_an_unambiguous_current_instance(self):
+        self.seed("First")
+        second = self.seed("Second", "b.example.com", 2000)
+        first = self.seed("First", second.host, second.port)
+        address = {"host": second.host.upper(), "port": second.port}
+        with patch.object(api, "stop_tunnel", return_value=True) as stop:
+            for path, extra in (("/api/ssh/tunnel/stop", {}), ("/api/ssh/jobs/connect", {}),
+                                ("/api/ssh/instances/delete", {"mode": 2})):
+                with self.subTest(path=path):
+                    self.assertEqual(self.request("POST", path, {**address, **extra}, PANEL)[0], 409)
+                    self.assertEqual(self.request("POST", path, {**address, **extra, "name": "Gone"}, PANEL)[0], 404)
+            stop.assert_not_called()
+            path = "/api/ssh/tunnel/stop"
+            self.assertEqual(self.request("POST", path, {**address, "name": "second"}, PANEL)[0], 200)
+            self.assertEqual(stop.call_args.args[0], second)
+            store.remove_instance(first.host, first.port, first.name)
+            self.assertEqual(self.request("POST", path, {**address, "name": first.name}, PANEL)[0], 404)
+            self.assertEqual(self.request("POST", path, address, PANEL)[0], 200)
+            self.assertEqual(stop.call_count, 2)
+
     def test_delete_mode_2_stops_tunnel_and_keeps_ssh_config(self):
         instance = self.seed()
         sshconfig.update_alias(instance, Reporter())
@@ -421,6 +441,25 @@ class ApiTests(TempPaths):
             status, _, _ = self.request("POST", "/api/ssh/orphans/stop", {}, PANEL)
         self.assertEqual(status, 200)
         stop.assert_called_once()
+
+    def test_tunnel_cleanup_reserves_the_manager_until_the_pid_records_are_updated(self):
+        item = self.seed()
+        target = {"name": item.name, "host": item.host, "port": item.port}
+
+        def check_reservation(*args):
+            with self.assertRaises(Failure), JOBS.while_idle():
+                self.fail("Concurrent SSH work was admitted during tunnel cleanup")
+            return True
+
+        for path, function, body in (("/api/ssh/tunnel/stop", "stop_tunnel", target),
+                                     ("/api/ssh/orphans/stop", "stop_orphans", {})):
+            with self.subTest(path=path), patch.object(api, function, side_effect=check_reservation) as stop:
+                with JOBS.while_idle():
+                    self.assertEqual(self.request("POST", path, body, PANEL)[0], 409)
+                stop.assert_not_called()
+                self.assertEqual(self.request("POST", path, body, PANEL)[0], 200)
+                stop.assert_called_once()
+                self.assertFalse(JOBS.busy)
 
     def test_orphans_are_hidden_while_a_job_is_running(self):
         # 初始化会先启动隧道、最后才保存实例，任务进行中不能把它列为孤儿。

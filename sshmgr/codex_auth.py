@@ -165,7 +165,7 @@ def configure(instance, job, choice, *, saved=False, reauthenticate=False):
             doc["model_catalog_json"] = str(home / ("autodl-models-" + generation + ".json"))
             job.info(f"已读取 {len(payload['ids'])} 个模型，可在远端 Codex 会话中选择。")
         elif directory["kind"] == "unavailable":
-            job.warn("服务商未开放模型目录，无法验证 Key 或列出模型；将使用远端 Codex 已有模型选项。")
+            job.warn("服务商未开放模型目录，将使用远端 Codex 已有模型选项。")
         if "model_catalog_json" in doc and "ids" not in payload:
             job.info("使用远端已有的自定义模型目录。")
         payload["key"] = credentials["key"]

@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -67,6 +68,12 @@ class ProviderTests(unittest.TestCase):
             self.assertNotIn("model", doc)
             self.assertNotIn("ids", payload)
             self.assertEqual("model_catalog_url" in doc["model_providers"][auth.PROVIDER], kind == "native")
+
+    def test_api_key_save_only_inspects_and_applies_for_new_and_saved_instances(self):
+        for saved in (False, True):
+            with self.subTest(saved=saved), patch.object(auth, "remote", side_effect=[self.state, {}]) as rpc:
+                auth.configure(self.instance, self.job, self.api, saved=saved)
+                self.assertEqual([call.args[1] for call in rpc.call_args_list], ["inspect", "apply"])
 
     def test_existing_auth_reused_and_failed_switch_does_not_apply(self):
         self.state["login"] = "openai_key"
@@ -143,11 +150,13 @@ class RemoteTests(unittest.TestCase):
         self.assertNotIn(secret, str(error.exception))
 
     def test_model_responses_errors_and_no_redirect(self):
+        native = {"models": [{"slug": "a", "visibility": "list", "supported_in_api": True}]}
         for data, expected in [({"data": [{"id": "a"}, {"id": "a"}, {"id": "b"}]}, {"kind": "ids", "ids": ["a", "b"]}),
-                               ({"models": [{"slug": "a"}]}, {"kind": "native", "count": 1})]:
+                               (native, {"kind": "native", "count": 1, "ids": ["a"]})]:
             opener = Mock()
             opener.open.return_value = io.BytesIO(json.dumps(data).encode())
-            with patch.object(remote_auth, "build_opener", return_value=opener):
+            with patch.object(remote_auth, "build_opener", return_value=opener), \
+                    patch.object(remote_auth.subprocess, "check_output", return_value=json.dumps(native).encode()):
                 self.assertEqual(remote_auth.model_directory("https://mock.invalid/v1", "dummy", "0.1.2"), expected)
             request = opener.open.call_args.args[0]
             self.assertEqual(request.get_header("Authorization"), "Bearer dummy")
@@ -161,6 +170,41 @@ class RemoteTests(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(remote_auth.AuthError, str(code)):
                         remote_auth.model_directory("https://mock.invalid", "dummy", "")
+
+    def test_native_catalog_requires_unique_slugs_and_cli_acceptance(self):
+        with patch.object(remote_auth.subprocess, "check_output", side_effect=OSError("private diagnostic")) as cli:
+            for slugs in (["  "], ["a", "a"]):
+                with self.assertRaisesRegex(remote_auth.AuthError, "slug"):
+                    remote_auth.validate_native_catalog(b"{}", [{"slug": s} for s in slugs])
+            cli.assert_not_called()
+            with self.assertRaisesRegex(remote_auth.AuthError, "CLI 无法解析") as error:
+                remote_auth.validate_native_catalog(b'{"models":[{"slug":"a"}]}', [{"slug": "a"}])
+            self.assertNotIn("private diagnostic", str(error.exception))
+
+    def test_retired_inference_action_is_rejected(self):
+        with tempfile.TemporaryDirectory() as home:
+            result = subprocess.run([sys.executable, remote_auth.__file__], input='{"action":"test_responses"}',
+                                    capture_output=True, text=True, check=True, timeout=10,
+                                    env=dict(os.environ, CODEX_HOME=home))
+            self.assertEqual(json.loads(result.stdout), {"error": "未知的远端认证操作。"})
+            self.assertEqual(list(Path(home).iterdir()), [])
+
+    def test_config_link_boundary_precedes_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "codex"
+            home.mkdir()
+            config, outside = home / "config.toml", Path(tmp) / "other.toml"
+            outside.write_text("user settings", encoding="utf8")
+            try:
+                config.symlink_to(outside)
+            except OSError:
+                original = Path.resolve
+                self.enterContext(patch.object(Path, "resolve", lambda p: outside if p == config else original(p)))
+            with patch.object(remote_auth.shutil, "which", return_value="codex"), \
+                    patch.object(remote_auth, "config_bytes") as read, self.assertRaisesRegex(remote_auth.AuthError, "CODEX_HOME"):
+                remote_auth.inspect(home, {})
+            read.assert_not_called()
+            self.assertEqual(outside.read_text(encoding="utf8"), "user settings")
 
     def test_atomic_write_rollback_and_conflict(self):
         temp = tempfile.TemporaryDirectory()
@@ -204,6 +248,16 @@ class RemoteTests(unittest.TestCase):
         self.assertEqual([m["slug"] for m in models], ["a", "b"])
         with self.assertRaisesRegex(remote_auth.AuthError, "变化"):
             remote_auth.apply(home, data)
+        # Revalidate the destination under the write lock, even if the digest still matches.
+        with tempfile.TemporaryDirectory() as elsewhere:
+            outside = Path(elsewhere) / "personal.toml"
+            outside.write_text("new", encoding="utf8")
+            resolve = Path.resolve
+            with patch.object(Path, "resolve", lambda path: outside if path == config else resolve(path)), \
+                 patch.object(remote_auth, "private_write") as write, self.assertRaisesRegex(remote_auth.AuthError, "CODEX_HOME"):
+                remote_auth.apply(home, dict(data, digest=hashlib.sha256(b"new").hexdigest(), generation="b"*32))
+            write.assert_not_called()
+            self.assertEqual(outside.read_text(encoding="utf8"), "new")
 
 
 if __name__ == "__main__":

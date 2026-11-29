@@ -1,5 +1,4 @@
-/* Native cross-document transitions; normal navigation remains the fallback. */
-@view-transition { navigation: auto; }
+/* The two page heads opt in before first paint, while external CSS is loading. */
 
 main { view-transition-name: page-content; }
 .topbar { view-transition-name: page-header; }

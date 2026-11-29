@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
+  <style>@view-transition { navigation: auto; }</style>
   <title>AutoDL SSH · 连接管理</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%231b3b31'/%3E%3Cpath d='M7 8.5l4 3.5-4 3.5M13 15.5h4' fill='none' stroke='%23a8e3bd' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/assets/shared/theme.css">
@@ -197,7 +198,7 @@
               <input data-api-key type="password" autocomplete="off" spellcheck="false" required maxlength="4096">
             </span>
           </label>
-          <small>密钥保存在远端当前用户的私有文件中。可用模型在 Codex 中选择。</small>
+          <small>服务商需支持 Responses API。保存时读取模型目录，模型在 Codex 中选择。密钥保存在远端当前用户的私有文件中。</small>
         </fieldset>
       </div>
     </div>
