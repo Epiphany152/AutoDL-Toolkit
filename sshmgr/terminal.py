@@ -1,6 +1,5 @@
 """在独立的本地控制台中打开已保存实例的交互式 SSH 会话。"""
 import base64
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,12 +9,7 @@ import sys
 
 from .config import Failure
 from .proc import NO_WINDOW, find_tool, run, ssh_args, tail
-
-
-def instance_id(instance):
-    # 旧记录没有 ID。名称区分同地址记录，用户名或地址变更会让旧卡片失效。
-    identity = [instance.name, instance.user, instance.host, int(instance.port)]
-    return hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()
+from .store import instance_id
 
 
 def _startup_options(executable, args):

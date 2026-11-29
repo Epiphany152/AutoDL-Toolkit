@@ -6,6 +6,7 @@
   const PREFIX = {step: "[执行]", ok: "[成功]", warn: "[提示]", fail: "[失败]", ask: "[确认]"};
   const isActive = state => state === "running" || state === "waiting";
   let job = null, lastSeq = 0, promptId = null, timer = null;
+  SSH.activeJob = () => job && isActive(job.state) ? job : null;
   let follow = true;  // 用户是否停留在日志底部；往上翻后暂停自动跟随
 
   function atBottom(log) {
