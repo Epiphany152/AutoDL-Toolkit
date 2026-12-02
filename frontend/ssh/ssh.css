@@ -343,17 +343,17 @@
   font-size: 12.5px;
   font-weight: 700;
 }
+/* 两张并排的入口卡：图标 + 名称 + 勾选。高度只比原分段控件高几像素，
+   窄屏由 auto-fit 自动改为上下排列。 */
 .ssh-page .mode-switch {
-  position: relative;
   display: grid;
   width: 100%;
   min-width: 0;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 5px;
-  padding: 4px;
-  border: 1px solid var(--ssh-line);
-  border-radius: 10px;
-  background: #f0f3f1;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 9px;
+  padding: 0;
+  border: 0;
+  background: transparent;
 }
 .ssh-page .mode-option { position: relative; min-width: 0; margin: 0; cursor: pointer; }
 .ssh-page .mode-option input {
@@ -365,53 +365,66 @@
   border: 0;
   opacity: 0;
 }
-.ssh-page .mode-option span {
-  position: relative;
-  z-index: 1;
-  display: block;
-  padding: 9px 12px;
-  border: 1px solid transparent;
-  border-radius: 7px;
-  color: #5f726a;
+.ssh-page .mode-option > span {
+  display: flex;
+  height: 100%;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 11px;
+  border: 1px solid #dde5e0;
+  border-radius: 11px;
+  color: #3f5349;
+  background: #fff;
   font-size: 12.5px;
   font-weight: 680;
   line-height: 1.3;
-  text-align: center;
-  transition: color var(--ssh-fast) var(--ssh-ease), background var(--ssh-fast) var(--ssh-ease);
+  text-align: left;
+  transition: border-color var(--ssh-fast) var(--ssh-ease),
+              background var(--ssh-fast) var(--ssh-ease);
 }
+.ssh-page .mode-option > span:hover { border-color: #b9cec3; }
+.ssh-page .mode-icon {
+  display: grid;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  place-items: center;
+  border-radius: 8px;
+  color: #2c6b52;
+  background: #edf5f0;
+  transition: color var(--ssh-fast) var(--ssh-ease),
+              background var(--ssh-fast) var(--ssh-ease);
+}
+.ssh-page .mode-icon svg,
+.ssh-page .mode-check svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.9;
+}
+.ssh-page .mode-check {
+  display: none;
+  width: 15px;
+  height: 15px;
+  flex: none;
+  margin-left: auto;
+  place-items: center;
+  border-radius: 50%;
+  color: #fff;
+  background: #2f8f5b;
+}
+.ssh-page .mode-check svg { width: 10px; height: 10px; stroke-width: 3.2; }
 .ssh-page .mode-option input:checked + span {
-  border-color: #d4e4d9;
+  border-color: #3f8f68;
   color: #1c674b;
-  background: #fff;
-  box-shadow: 0 1px 2px rgb(25 68 47 / 7%);
+  background: #f5faf7;
 }
+.ssh-page .mode-option input:checked + span .mode-icon { color: #fff; background: #2f8f5b; }
+.ssh-page .mode-option input:checked + span .mode-check { display: grid; }
 .ssh-page .mode-option input:focus-visible + span { outline: 2px solid #4b9a76; outline-offset: 1px; }
-
-/* A sliding thumb makes switching modes feel physical. Browsers without
-   :has() keep the plain checked background above. */
-@supports selector(:has(*)) {
-  .ssh-page .mode-switch::before {
-    position: absolute;
-    top: 4px;
-    bottom: 4px;
-    left: 4px;
-    width: calc(50% - 6.5px);
-    border-radius: 7px;
-    background: #fff;
-    box-shadow: 0 1px 2px rgb(25 68 47 / 9%), 0 0 0 1px rgb(25 68 47 / 4%);
-    content: "";
-    pointer-events: none;
-    transition: transform .22s var(--ssh-ease);
-  }
-  .ssh-page .mode-switch:has(input[value="clone"]:checked)::before {
-    transform: translateX(calc(100% + 5px));
-  }
-  .ssh-page .mode-option input:checked + span {
-    border-color: transparent;
-    background: transparent;
-    box-shadow: none;
-  }
-}
 
 .ssh-page .mode-hint {
   margin: -8px 0 0;
