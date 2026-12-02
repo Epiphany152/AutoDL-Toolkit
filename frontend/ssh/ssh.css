@@ -640,6 +640,8 @@
   align-items: baseline;
   gap: 5px 10px;
 }
+/* 固定三行结构：名称 / 用户名@主机:端口 / 状态标签。
+   地址整行占位，避免名称长短或窗口宽度不同时在“同一行 / 第二行”之间跳动。 */
 .ssh-page .instance-head:has(.sort-grip:not([hidden])) { padding-inline-end: 28px; }
 .ssh-page .sort-grip {
   position: absolute;
@@ -682,7 +684,7 @@
   overflow-wrap: anywhere;
 }
 .ssh-page .instance-head .mono { color: #495950; font-size: 13.5px; font-variant-numeric: tabular-nums; }
-.ssh-page .instance-address { min-width: 0; }
+.ssh-page .instance-address { flex: 0 0 100%; min-width: 0; }
 .ssh-page .copy-value {
   display: inline;
   min-height: 0;
