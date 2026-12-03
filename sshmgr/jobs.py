@@ -131,6 +131,7 @@ class JobManager:
 
     @contextmanager
     def while_idle(self):
+        """在锁内执行一次操作，可用返回的启动函数把占用交给后台任务。"""
         if not self._lock.acquire(blocking=False):
             raise Failure("其他 SSH 操作正在执行，请稍后重试。")
         try:
@@ -138,23 +139,26 @@ class JobManager:
                 raise Failure("服务正在关闭，已停止接受 SSH 操作。")
             if self._working():
                 raise Failure("已有任务正在执行，请等待完成或先取消。")
-            yield
+            yield self._start_locked
         finally:
             self._lock.release()
 
     def start(self, kind, title, target, *args):
-        with self.while_idle():
-            job = Job(kind, title)
-            worker = threading.Thread(target=self._run, args=(job, target, args), name=f"ssh-job-{job.id}",
-                                      daemon=True)
-            previous = self.current
-            self.current = job  # 新任务替换旧任务，旧任务里的一次性验证码随之丢弃
-            try:
-                worker.start()
-            except RuntimeError:
-                self.current = previous
-                raise
-            self._worker = worker
+        with self.while_idle() as start_job:
+            return start_job(kind, title, target, *args)
+
+    def _start_locked(self, kind, title, target, *args):
+        job = Job(kind, title)
+        worker = threading.Thread(target=self._run, args=(job, target, args), name=f"ssh-job-{job.id}",
+                                  daemon=True)
+        previous = self.current
+        self.current = job  # 新任务替换旧任务，旧任务里的一次性验证码随之丢弃
+        try:
+            worker.start()
+        except RuntimeError:
+            self.current = previous
+            raise
+        self._worker = worker
         return job
 
     def open(self):

@@ -142,12 +142,13 @@ class RemoteKeyTests(TempPaths):
         def probe(instance, command, timeout):
             # OpenSSH must not consult or update the developer's SSH config, agent or known_hosts.
             ssh = proc.ssh_command(instance, command, accept_new=False)
-            ssh[1:1] = ["-F", "none", "-o", "IdentityAgent=none", "-o", "GlobalKnownHostsFile=none",
+            ssh[1:1] = ["-o", "IdentityAgent=none", "-o", "GlobalKnownHostsFile=none",
                         "-o", f'UserKnownHostsFile="{config.KNOWN_HOSTS.as_posix()}"']
             return proc.run(ssh, timeout=timeout)
 
         self.enterContext(patch.object(keys, "run_ssh", side_effect=probe))
-        self.enterContext(patch.object(flows, "complete_setup", side_effect=lambda i, job, auth: store.save_instance(i, job)))
+        self.enterContext(patch.object(flows, "complete_setup",
+                                      side_effect=lambda i, job, auth, **kw: store.save_instance(i, job, **kw)))
         self.assertFalse(self.authorized.exists())
         flows.initialize(reporter, "new", "fixture", self.host, self.port, "Box")
         password.assert_called_once()

@@ -7,7 +7,7 @@ const scheduleLabels = {immediate:"立即抢卡", daily:"每日定时", once:"�
 const terminal = ["idle","success","stopped","expired"];
 let receivedAt = 0;
 let taskRequest, serviceOnline = false;
-let lastFeedback;
+let lastFeedback, reviewTarget;
 let state, account, lastTask, optionsRevision = 0, pending = false, imageTimer = null;
 let sources = [], sourcesAccount;
 const sourceStatuses = {shutdown:"已关机", shutdown_by_starting_error:"开机异常",
@@ -17,6 +17,7 @@ const sourceStatuses = {shutdown:"已关机", shutdown_by_starting_error:"开机
 async function api(path, body) {
   const opts = body === undefined ? {} : {method:"POST", headers:{"Content-Type":"application/json",
     "X-Grab-Panel":"1"}, body:JSON.stringify(body)};
+  if (path === "task") opts.signal = AbortSignal.timeout(8000);
   const res = await fetch("/api/" + path, {...opts, cache:"no-store"});
   const data = await res.json();
   if (!res.ok) throw Error(typeof data.detail === "string" ? data.detail : t("输入有误，请检查数量、间隔、价格和调度时间。"));
@@ -31,12 +32,15 @@ function setText(id, text) {
   const node = el(id);
   if (node.textContent !== text) node.textContent = text;
 }
-function action(id, callback) {
+function action(id, callback, busyId=id) {
   el(id).addEventListener("click", async event => {
     event.preventDefault();
     if (pending) return;
     pending = true;
-    el(id).disabled = true;
+    const button = el(busyId);
+    button.disabled = true;
+    button.classList.add("is-loading");
+    button.setAttribute("aria-busy", "true");
     try {
       const operation = callback();
       if (state) render(state);
@@ -44,10 +48,12 @@ function action(id, callback) {
     }
     catch (error) { feedback(t(error.message), true); }
     finally {
-      await poll();
       pending = false;
-      el(id).disabled = false;
+      button.disabled = false;
+      button.classList.remove("is-loading");
+      button.removeAttribute("aria-busy");
       if (state) render(state);
+      void poll();
     }
   });
 }
@@ -249,26 +255,43 @@ action("preview", async () => {
     ? t("匹配到 {gpu}，主机 {machine}，地区 {region}，扩容 {expand_gb} GB，整机报价 ¥{price}/小时（含磁盘日费 ¥{disk_daily_price}/日的折算）。", match)
     : t("匹配到 {gpu}，主机 {machine}，整机报价 ¥{price}/小时。", match));
 });
-action("start", async () => { await api("start", config()); feedback(t("任务已启动。")); });
+async function changeTask(path, payload) {
+  // Apply the acknowledged task before unlocking its buttons. A periodic read
+  // already in flight may still describe the task before this action.
+  const result = await api(path, payload);
+  taskRequest = null;
+  render({...result, browser_mode:state?.browser_mode, review_busy:result.phase === "review"});
+  return result;
+}
+action("start", async () => { await changeTask("start", config()); feedback(t("任务已启动。")); });
 el("form").onsubmit = event => {event.preventDefault(); if (!el("start").disabled) el("start").click();};
 action("save", async () => {
   if (!el("interval").reportValidity()) return;
-  await api("interval", {interval:el("interval").valueAsNumber});
+  await changeTask("interval", {interval:el("interval").valueAsNumber});
   feedback(t("重试间隔已保存。"));
 });
 action("stop", async () => {
-  const result = await api("stop", {});
+  const result = await changeTask("stop", {});
   feedback(t(["submitting","review"].includes(result.phase) ? "已取消后续调度，已提交订单仍须核对。" : "任务已停止。"));
 });
-action("resume", async () => { await api("resume", {}); });
-action("resolve", async () => {
-  const name = state?.name;
-  if (state?.phase === "review" && name && confirm(t("已在「我的实例」核对本次订单，结束本地任务？已提交的订单仍可能生效。"))) {
-    await api("resolve", {name});
-    feedback(t("本地任务已结束。"));
-  }
+action("resume", async () => { await changeTask("resume", {}); });
+const reviewDialog = el("reviewDialog");
+el("resolve").addEventListener("click", () => {
+  if (pending || !serviceOnline || state?.phase !== "review" || !state.name || state.review_busy || reviewDialog.open) return;
+  reviewTarget = state.name;
+  setText("reviewOrder", reviewTarget);
+  reviewDialog.showModal();
 });
+action("confirmReview", async () => {
+  const name = reviewTarget;
+  if (!reviewDialog.open) return;
+  reviewDialog.close();
+  if (!serviceOnline || state?.phase !== "review" || state.review_busy || state.name !== name) return;
+  await changeTask("resolve", {name});
+  feedback(t("本地任务已结束。"));
+}, "resolve");
 function render(data) {
+  if (reviewDialog.open && (data.phase !== "review" || data.name !== reviewTarget || data.review_busy)) reviewDialog.close();
   const live = !terminal.includes(data.phase);
   if (live && lastTask !== data.name) {
     const cfg = data.settings;
@@ -367,6 +390,7 @@ async function poll() {
     if (taskRequest !== request) return;
     taskRequest = null;
     serviceOnline = false;
+    if (reviewDialog.open) reviewDialog.close();
     renderConnection();
     return;
   }

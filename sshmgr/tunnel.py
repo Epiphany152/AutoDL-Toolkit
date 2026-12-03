@@ -2,15 +2,17 @@
 import hashlib
 import os
 import re
+import secrets
 import subprocess
 import time
 from dataclasses import dataclass, replace
 from enum import Enum
+from itertools import chain
 
 from . import config as cfg
 from .config import Failure
 from .identity import key_path
-from .proc import require_tools, run, run_ssh, tail
+from .proc import require_tools, run, run_ssh, ssh_args, tail
 from .store import load_instances, safe_name
 
 # 从启动隧道到远程代理可用的总时间预算（秒）。单次探测另有上限，
@@ -20,6 +22,7 @@ READY_TIMEOUT = 90
 PORT_RELEASE_TIMEOUT = 30
 # 旧网络留下的监听可以持续数分钟。在远端回环地址上依次检查少量备用端口。
 ALTERNATE_REMOTE_PORTS = range(17897, 17901)
+DYNAMIC_PORT_ATTEMPTS = 6
 
 _PROXY_BEGIN = "AUTODL_PROXY_PROBE_BEGIN"
 _PROXY_METRICS = "AUTODL_PROXY_PROBE_METRICS"
@@ -365,19 +368,26 @@ def _stop_instance_record(pid_file, process, reporter):
         return False
 
 
-def _details(paths):
-    text = ""
-    for key in ("log", "stderr"):
-        if paths[key].exists():
-            text += paths[key].read_text(encoding="utf-8", errors="replace")
-    return text.strip()
+def _details(paths, log_start):
+    # ssh -E 追加写日志，只有本次启动的输出能用于判定绑定竞争。
+    chunks = []
+    for key, offset in (("log", log_start), ("stderr", 0)):
+        if paths[key].is_file():
+            with paths[key].open("rb") as handle:
+                handle.seek(offset)
+                chunks.append(handle.read().decode("utf-8", errors="replace"))
+    return "\n".join(chunks).strip()
+
+
+class ForwardBindFailure(Failure):
+    """SSH 已退出并报告远端转发绑定失败。"""
 
 
 def _tunnel_failure(port, details):
     """SSH 因远端端口被占用而退出时，给出可操作的提示而不是只抛 ssh 原文。"""
-    if "remote port forwarding failed" in details.casefold():
-        return Failure(f"远程 {port} 端口已被占用，SSH 无法建立反向转发。"
-                       f"请核对使用该端口的转发会话，待端口释放后再点「连接」。详情：{details}")
+    if re.search(rf"remote port forwarding failed for listen port {port}\b", details, re.I):
+        return ForwardBindFailure(f"远程 {port} 端口无法绑定，SSH 无法建立反向转发。"
+                                  f"请核对端口是否已被占用，以及服务器是否允许转发。详情：{details}")
     return Failure(f"SSH 隧道进程已退出。详情：{details}")
 
 
@@ -455,6 +465,27 @@ def _wait_for_closed_port(instance, reporter, port):
         time.sleep(min(1, remaining))
 
 
+def _recorded_alternate_ports(instance):
+    """找回最近的动态候选，限制连续换网后需要逐个探测的历史监听数量。"""
+    import psutil
+
+    label = _paths(instance)["pid"].name.split(".")[1]
+    recorded = []
+    for path in cfg.TUNNEL_DIR.glob(f"v2.{label}.*-{int(instance.port)}.pid"):
+        try:
+            process = _managed_process(path)
+            if process is None:
+                continue
+            args = process.cmdline()
+            forward = args[args.index("-R") + 1].split(":")
+            port = int(forward[1])
+            if port >= 49152 and _paths(replace(instance, remote_proxy_port=port))["pid"] == path:
+                recorded.append((process.create_time(), port))
+        except (Failure, OSError, psutil.Error, ValueError, IndexError):
+            continue
+    return [port for _, port in sorted(recorded, reverse=True)[:2]]
+
+
 def _try_alternate_tunnel(candidate, reporter):
     import psutil
 
@@ -467,36 +498,92 @@ def _try_alternate_tunnel(candidate, reporter):
             owned = _owned_process(candidate)
             if owned is None:
                 return False
-            health = test_remote_proxy(candidate, timeout=15)
-            reporter.check_cancel()
-            return health.state is ProxyState.HEALTHY and owned == _owned_process(candidate)
         except (psutil.Error, OSError, Failure):
             return False
+        consecutive_timeouts = True
+        for attempt in range(2):
+            health = test_remote_proxy(candidate, timeout=15)
+            reporter.check_cancel()
+            try:
+                same_owner = owned == _owned_process(candidate)
+            except (psutil.Error, OSError, Failure):
+                same_owner = False
+            if not same_owner:
+                raise Failure(f"备用端口 {port} 的进程身份在探测期间发生变化或无法核实，未复用、回收或新建隧道。")
+            if health.state in (ProxyState.HEALTHY, ProxyState.UPSTREAM_HTTP_ERROR):
+                # 完整的目标 HTTP 响应已经验证传输。限流等上游错误不能触发换端口。
+                if health.state is ProxyState.UPSTREAM_HTTP_ERROR:
+                    reporter.warn(proxy_failure_message(health) + f" 复用已核实身份的备用隧道 {port}。")
+                return True
+            consecutive_timeouts = consecutive_timeouts and health.state is ProxyState.PROXY_TIMEOUT
+            if health.state is ProxyState.PROXY_CONNECT_REJECTED:
+                break
+            if attempt == 0:
+                reporter.warn(proxy_failure_message(health))
+                reporter.step(f"复查备用代理 {port}，暂不分配新端口")
+                time.sleep(2)
+                reporter.check_cancel()
+        if consecutive_timeouts or health.state is ProxyState.PROXY_ENDPOINT_UNREACHABLE:
+            availability = remote_port_open(candidate, timeout=10)
+            reporter.check_cancel()
+            if availability.state is PortState.OPEN and consecutive_timeouts:
+                reporter.warn(f"备用端口 {port} 仍在监听，但连续两次未收到 CONNECT 响应；保留旧进程并检查其他端口。")
+                return False
+            if availability.state is not PortState.CLOSED:
+                raise Failure(f"备用端口 {port} 未确认 CLOSED，保留现有隧道，未分配新端口。详情：{availability.detail}")
+        else:
+            raise Failure(proxy_failure_message(health) +
+                          f" 备用隧道 {port} 的传输状态未通过验证，已保留现有进程，未分配新端口。")
     if availability.state is not PortState.CLOSED:
         raise Failure(f"无法确认远端备用端口 {port} 的状态，保留原配置。详情：{availability.detail}")
-    # 候选端口已释放，本地旧进程可能仍在等待网络；不要覆盖其记录。
+    # 远端已经明确拒绝连接。只回收这个候选端口、有创建时间的本实例旧进程。
     pid_file = _paths(candidate)["pid"]
     if pid_file.exists():
-        _stop_instance_record(pid_file, None, reporter)
+        try:
+            process = _managed_process(pid_file, candidate)
+            if process is not None:
+                saved = _pid_identity(pid_file)
+                if not saved or saved[2] is None or not _same_path(saved[1], candidate.identity_path):
+                    return False
+                reporter.check_cancel()
+                if process != _managed_process(pid_file, candidate):
+                    return False
+            _stop_instance_record(pid_file, process, reporter)
+        except (psutil.Error, OSError, Failure) as error:
+            reporter.warn(f"跳过无法安全回收的备用端口 {port}：{error}")
+            return False
         if pid_file.exists():
             return False
     if next(_instance_records(candidate), None) is not None:
         return False
-    _launch_and_verify_tunnel(candidate, reporter)
+    try:
+        _launch_and_verify_tunnel(candidate, reporter)
+    except ForwardBindFailure:
+        # 探测后其他监听者可能先绑定。只在本次进程已回滚且端口确实开放时换候选。
+        if pid_file.exists() or remote_port_open(candidate).state is not PortState.OPEN:
+            raise
+        reporter.warn(f"备用端口 {port} 在绑定前已被占用，继续检查下一端口。")
+        return False
     return True
 
 
 def _start_alternate_tunnel(instance, reporter):
-    reporter.warn(f"远端 {instance.remote_port} 仍在监听，代理连续两次超时。将保留旧转发并检查备用端口。")
-    for port in dict.fromkeys((int(instance.proxy_port), *ALTERNATE_REMOTE_PORTS)):
-        if port == instance.remote_port:
+    reporter.warn(f"保留远端 {instance.remote_port} 的现有监听，检查本实例的备用端口。")
+    # 同一 SSH 端点上的不同账号也共享 TCP 端口。其他记录当前使用的端口留给原实例。
+    tried = {other.remote_port for other in load_instances() if other.same_address(instance.host, instance.port)
+             and (other.name, other.user) != (instance.name, instance.user)}
+    tried.add(instance.remote_port)
+    dynamic = secrets.SystemRandom().sample(range(49152, 65536), DYNAMIC_PORT_ATTEMPTS)
+    for port in chain((int(instance.proxy_port),), _recorded_alternate_ports(instance), ALTERNATE_REMOTE_PORTS, dynamic):
+        if port in tried:
             continue
+        tried.add(port)
         candidate = replace(instance, remote_proxy_port=port)
         if _try_alternate_tunnel(candidate, reporter):
             instance.remote_proxy_port = None if port == int(instance.proxy_port) else port
             reporter.ok(f"已切换到远端代理 127.0.0.1:{port}，继续使用本机 Clash 端口 {instance.proxy_port}。")
             return "managed"
-    raise Failure("未找到空闲端口或可复用的备用隧道，已保留原隧道。请在实例终端用 ss -ltnp 核对监听。")
+    raise Failure("首选及本轮动态候选端口均不可用，已保留原隧道和端口。再次连接会选择新的动态候选。")
 
 
 def start_reverse_tunnel(instance, reporter):
@@ -514,6 +601,7 @@ def start_reverse_tunnel(instance, reporter):
         if probe.state is ProxyState.PROXY_TIMEOUT:
             availability = remote_port_open(instance)
             if availability.state is PortState.OPEN:
+                reporter.warn(f"远端 {port} 仍在监听，代理连续两次超时。")
                 return _start_alternate_tunnel(instance, reporter)
             if availability.state is not PortState.CLOSED:
                 raise Failure(f"无法确认远端 {port} 的监听状态，保留原隧道。详情：{availability.detail}")
@@ -535,7 +623,12 @@ def start_reverse_tunnel(instance, reporter):
     stop_tunnel(instance, reporter)
     if next(_instance_records(instance), None) is not None:
         raise Failure("之前的 SSH 隧道进程未能安全停止，已取消重复启动。请检查本地隧道日志或重启工具后重试。")
-    return _launch_and_verify_tunnel(instance, reporter)
+    try:
+        return _launch_and_verify_tunnel(instance, reporter)
+    except ForwardBindFailure:
+        if _paths(instance)["pid"].exists() or remote_port_open(instance).state is not PortState.OPEN:
+            raise
+        return _start_alternate_tunnel(instance, reporter)
 
 
 def _launch_and_verify_tunnel(instance, reporter):
@@ -546,12 +639,10 @@ def _launch_and_verify_tunnel(instance, reporter):
     reporter.step(f"启动 SSH 反向隧道（远端 127.0.0.1:{port} -> 本地 Clash {instance.proxy_port}）")
     cfg.LOG_DIR.mkdir(parents=True, exist_ok=True)
     cfg.TUNNEL_DIR.mkdir(parents=True, exist_ok=True)
-    args = [require_tools()["ssh"], "-N", "-T", "-i", str(instance.identity_path),
-            "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
-            "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
-            "-o", "StrictHostKeyChecking=accept-new", "-E", str(paths["log"]),
-            "-R", f"127.0.0.1:{port}:127.0.0.1:{int(instance.proxy_port)}", "-p", str(instance.port), instance.target]
+    args = [require_tools()["ssh"], *ssh_args(instance), "-N", "-o", "ExitOnForwardFailure=yes",
+            "-E", str(paths["log"]), "-R", f"127.0.0.1:{port}:127.0.0.1:{int(instance.proxy_port)}", instance.target]
     try:
+        log_start = paths["log"].stat().st_size if paths["log"].is_file() else 0
         process = _launch(args, paths)
     except OSError as error:
         raise Failure(f"无法启动 SSH 隧道进程：{error}") from None
@@ -563,7 +654,7 @@ def _launch_and_verify_tunnel(instance, reporter):
         try:
             created = psutil.Process(process.pid).create_time()
         except psutil.NoSuchProcess:
-            raise _tunnel_failure(port, _details(paths)) from None
+            raise _tunnel_failure(port, _details(paths, log_start)) from None
         except (OSError, psutil.Error) as error:
             raise Failure(f"无法登记 SSH 进程的创建时间：{error}") from None
         record = f"{process.pid}\n{created}"
@@ -574,7 +665,7 @@ def _launch_and_verify_tunnel(instance, reporter):
 
         time.sleep(2)
         if process.poll() is not None:
-            raise _tunnel_failure(port, _details(paths))
+            raise _tunnel_failure(port, _details(paths, log_start))
 
         deadline = time.monotonic() + READY_TIMEOUT
         last_probe = None
@@ -593,12 +684,12 @@ def _launch_and_verify_tunnel(instance, reporter):
             if probe.state is ProxyState.HEALTHY:
                 reporter.check_cancel()
                 if process.poll() is not None:
-                    raise Failure(f"远程代理探测期间 SSH 隧道进程已退出。详情：{_details(paths)}")
+                    raise _tunnel_failure(port, _details(paths, log_start))
                 ready = True
                 reporter.ok("SSH 反向隧道已建立，AutoDL 可以访问 ChatGPT。")
                 return "managed"
             if process.poll() is not None:
-                raise _tunnel_failure(port, _details(paths))
+                raise _tunnel_failure(port, _details(paths, log_start))
             if probe.state is ProxyState.UPSTREAM_HTTP_ERROR:
                 raise Failure(proxy_failure_message(probe))
 
@@ -654,7 +745,7 @@ def _managed_process(pid_file, instance=None):
             return None
         user, host = arguments[-1].split("@")
         switches = set()
-        fields = {"-i": [], "-E": [], "-p": [], "-R": [], "-o": []}
+        fields = {"-i": [], "-E": [], "-p": [], "-R": [], "-o": [], "-F": []}
         args = iter(arguments[1:-1])
         for flag in args:
             if flag in ("-N", "-T"):
@@ -668,9 +759,12 @@ def _managed_process(pid_file, instance=None):
                 return None
         if switches != {"-N", "-T"} or any(len(fields[f]) != 1 for f in ("-i", "-E", "-p", "-R")):
             return None
+        if fields["-F"] not in ([], ["none"]):  # 旧版隧道没有 -F。
+            return None
         options = {value.casefold() for value in fields["-o"]}
         required = {"identitiesonly=yes", "batchmode=yes", "exitonforwardfailure=yes"}
-        allowed = required | {"serveraliveinterval=30", "serveralivecountmax=3", "stricthostkeychecking=accept-new"}
+        allowed = required | {"serveraliveinterval=30", "serveralivecountmax=3", "stricthostkeychecking=accept-new",
+                              "identityfile=none", "connecttimeout=15"}
         if not required <= options <= allowed:
             return None
         identity, log = fields["-i"][0], fields["-E"][0]
@@ -732,23 +826,22 @@ def list_orphans(instances):
         try:
             process = _orphan_process(pid_file)
         except Exception:
-            process = None
+            orphans.append({"name": pid_file.name, "pid": None, "running": False, "status_unknown": True})
+            continue
         orphans.append({"name": pid_file.name,
                         "pid": process.pid if process is not None else None,
                         "running": process is not None})
     return orphans
 
 
-def stop_orphans(instances, reporter):
-    """停止所有没有实例记录的隧道；无法验证身份的进程只清理过期 PID 文件。"""
+def stop_orphans(instances, reporter, *, records_only=False):
+    """清理过期 PID 记录。仅在允许停止时终止身份已验证的遗留隧道。"""
     import psutil
 
-    if not cfg.TUNNEL_DIR.exists():
-        reporter.info("没有需要停止的孤儿隧道进程。")
-        return 0
     stopped = 0
-    cleaned = 0
+    found = False
     for pid_file in _orphan_pid_files(instances):
+        found = True
         try:
             process = _orphan_process(pid_file)
         except Exception as error:
@@ -756,8 +849,10 @@ def stop_orphans(instances, reporter):
             continue
         if process is None:
             pid_file.unlink(missing_ok=True)
-            cleaned += 1
-            reporter.info(f"已清理过期或身份不匹配的 PID 记录：{pid_file.name}")
+            reporter.ok(f"已清理过期或身份不匹配的 PID 记录：{pid_file.name}")
+            continue
+        if records_only:
+            reporter.warn(f"遗留隧道 PID {process.pid} 仍在运行，已保留进程和记录。")
             continue
         try:
             _terminate_verified_process(process)
@@ -766,10 +861,10 @@ def stop_orphans(instances, reporter):
             reporter.ok(f"已停止孤儿隧道进程 {process.pid}（{pid_file.name}）。")
         except psutil.NoSuchProcess:
             pid_file.unlink(missing_ok=True)
-            cleaned += 1
+            reporter.ok(f"遗留隧道进程已退出，已清理 PID 记录：{pid_file.name}")
         except Exception as error:
             reporter.warn(f"未能停止 {pid_file.name}：{error}")
-    if not stopped and not cleaned:
-        reporter.info("没有需要停止的孤儿隧道进程。")
+    if not found:
+        reporter.info("没有需要清理的过期隧道记录。" if records_only else "没有需要停止的孤儿隧道进程。")
     return stopped
 

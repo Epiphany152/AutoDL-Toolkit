@@ -30,8 +30,7 @@ def test_key_auth(instance, reporter, retries=1):
     code, out, err = run_ssh(instance, f"printf '{KEY_OK}\\n'", timeout=60)
     text = out + err
     if code == 0 and KEY_OK in out.splitlines():
-        # ssh.exe 也可能使用用户 config 中额外配置的 IdentityFile 或复用已有连接。
-        # 用只加载该实例私钥的连接核实，避免把另一把密钥误记为已授权。
+        # 再用只加载该实例私钥的连接核实远端确实接受这把密钥。
         if not _accepts_identity(instance):
             return False
         reporter.ok("SSH 私钥认证成功，无需输入服务器密码。")

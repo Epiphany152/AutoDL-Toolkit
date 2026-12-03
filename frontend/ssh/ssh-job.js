@@ -65,10 +65,15 @@
     else track.setAttribute("aria-valuenow", String(Math.round(pct)));
   }
 
-  function linkify(text, node) {
-    // 设备代码登录的授权链接做成可点击链接；其余内容一律按纯文本显示。
+  function renderLoginLine(text, node) {
+    const waiting = expectingDeviceCode;
+    expectingDeviceCode = false;
+    // 先分出完整授权链接。链接中的参数即使形似验证码，也要保持可点击。
     text.split(/(https:\/\/[^\s"'<>]*[^\s"'<>.,;:!?)\]）。，])/g).forEach((part, index) => {
-      if (index % 2 === 0) { if (part) node.append(part); return; }
+      if (index % 2 === 0) {
+        if (part) appendLoginText(part, node, waiting);
+        return;
+      }
       const link = document.createElement("a");
       link.href = part;
       link.target = "_blank";
@@ -78,21 +83,31 @@
     });
   }
 
-  function renderLoginLine(text, body) {
-    const value = text.trim();
-    const isCode = /^[A-Z0-9]{3,8}(?:-[A-Z0-9]{3,8})+$/.test(value) ||
-      (expectingDeviceCode && /^[A-Za-z0-9-]{4,32}$/.test(value));
-    expectingDeviceCode = /\benter (?:this|the) one-time code\b/i.test(value);
-    if (!isCode) {
-      linkify(text, body);
+  function appendLoginText(text, body, waiting) {
+    const prompt = /(?:\b(?:one[- ]time|device|verification|login|user) code\b|\benter (?:this |the |your )?code\b|\bcode(?=\s*:)|验证码)/i.exec(text);
+    const afterPrompt = prompt ? prompt.index + prompt[0].length : 0;
+    const tail = text.slice(afterPrompt);
+    // 有明确分隔符时支持混合大小写。普通提示词（如 "into your browser"）不充当验证码。
+    const inline = prompt && (/^\s*(?:is\b\s*[:：]?|[是为:：=])\s*["'“「\x60]?([a-z0-9-]{4,32})(?![a-z0-9-])/i.exec(tail)
+      || /^\s+([A-Z0-9-]{4,32})(?![A-Za-z0-9-])/.exec(tail));
+    const grouped = /\b[A-Z0-9]{3,8}(?:-[A-Z0-9]{3,8})+\b/.exec(text);
+    const standalone = waiting && /^[A-Za-z0-9-]{4,32}$/.test(text.trim());
+    const value = inline?.[1] || grouped?.[0] || (standalone ? text.trim() : "");
+    if (!value) {
+      if (prompt) expectingDeviceCode = true;
+      body.append(text);
       return;
     }
+    const index = text.indexOf(value, inline ? afterPrompt : 0);
+    expectingDeviceCode = false;
+    body.append(text.slice(0, index));
     deviceCodes.add(value);
     const action = $("deviceCodeAction").content.cloneNode(true);
     const button = action.querySelector("button"), code = button.querySelector("code");
     const status = action.querySelector('[role="status"]');
     code.textContent = value;
     body.append(button, status);
+    body.append(text.slice(index + value.length));
     let reset;
     button.addEventListener("click", async () => {
       clearTimeout(reset);
@@ -149,7 +164,8 @@
     const log = $("log");
     let text = Array.from(log.children, row => {
       const time = row.querySelector("time")?.textContent || "";
-      const message = row.querySelector(".device-code-copy") ? "「已隐藏」" : row.lastElementChild.textContent;
+      // 设备登录的整段输出都由后端标记为 secret，包括未识别格式和带参数的授权链接。
+      const message = row.classList.contains("lv-secret") ? "「已隐藏」" : row.lastElementChild.textContent;
       return [time && `[${time}]`, message].filter(Boolean).join(" ");
     }).join("\n");
     // 即使用户清空过显示区，后续提示也可能再次引用本任务的验证码。

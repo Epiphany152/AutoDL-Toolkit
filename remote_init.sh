@@ -110,13 +110,85 @@ proxy_port_open() {
     bash -c 'exec 9<>/dev/tcp/127.0.0.1/'"$PROXY_PORT" >/dev/null 2>&1
 }
 
+read_managed_proxy_urls() {
+    # Read only literal URLs in complete owned blocks; never execute user dotfiles.
+    # Keep previous URLs in these blocks so shells opened before several rotations
+    # can still have their stale inherited environment cleaned on the next startup.
+    local file
+    for file in "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+        [ -f "$file" ] || continue
+        awk -v start="$START_MARKER" -v end="$END_MARKER" \
+            -v path_start="$PATH_START_MARKER" -v path_end="$PATH_END_MARKER" '
+            $0 == start || $0 == path_start { block=$0; urls=""; next }
+            $0 == end || $0 == path_end {
+                if ((block == start && $0 == end) || (block == path_start && $0 == path_end)) printf "%s", urls
+                block=""; urls=""; next
+            }
+            block {
+                value=$0
+                sub(/^[[:space:]]+/, "", value)
+                if (value ~ /^export[[:space:]]+(HTTP_PROXY|HTTPS_PROXY|http_proxy|https_proxy)=/) {
+                    sub(/^export[[:space:]]+(HTTP_PROXY|HTTPS_PROXY|http_proxy|https_proxy)=/, "", value)
+                    sub(/[[:space:]]+$/, "", value)
+                    quote=substr(value, 1, 1)
+                    if ((quote == "\"" || quote == sprintf("%c", 39)) && substr(value, length(value), 1) == quote)
+                        value=substr(value, 2, length(value)-2)
+                } else if (value ~ /^# AUTODL MANAGED PROXY URL: /) {
+                    sub(/^# AUTODL MANAGED PROXY URL: /, "", value)
+                } else next
+                if (value ~ /^http:\/\/127\.0\.0\.1:[0-9]+$/) {
+                    port=value
+                    sub(/^.*:/, "", port)
+                    if (length(port) <= 5 && port+0 >= 1 && port+0 <= 65535) urls=urls value "\n"
+                }
+            }
+        ' "$file"
+    done
+}
+
 clear_managed_proxy_environment() {
-    [ "${HTTP_PROXY:-}" != "$PROXY_URL" ] || unset HTTP_PROXY
-    [ "${HTTPS_PROXY:-}" != "$PROXY_URL" ] || unset HTTPS_PROXY
-    [ "${http_proxy:-}" != "$PROXY_URL" ] || unset http_proxy
-    [ "${https_proxy:-}" != "$PROXY_URL" ] || unset https_proxy
-    [ "${NO_PROXY:-}" != "localhost,127.0.0.1,::1" ] || unset NO_PROXY
-    [ "${no_proxy:-}" != "localhost,127.0.0.1,::1" ] || unset no_proxy
+    local variable url
+    for variable in HTTP_PROXY HTTPS_PROXY http_proxy https_proxy; do
+        for url in "${MANAGED_PROXY_URLS[@]}"; do
+            if [ "${!variable:-}" = "$url" ]; then
+                unset "$variable"
+                [ "${NO_PROXY:-}" != "localhost,127.0.0.1,::1" ] || unset NO_PROXY
+                [ "${no_proxy:-}" != "localhost,127.0.0.1,::1" ] || unset no_proxy
+                break
+            fi
+        done
+    done
+}
+
+emit_proxy_environment() {
+    local variable url separator
+    for url in "${MANAGED_PROXY_URLS[@]}"; do
+        printf '# AUTODL MANAGED PROXY URL: %s\n' "$url"
+    done
+    printf '%s\n' \
+        "if bash -c 'exec 9<>/dev/tcp/127.0.0.1/$PROXY_PORT' >/dev/null 2>&1; then" \
+        "    export HTTP_PROXY=\"$PROXY_URL\"" \
+        "    export HTTPS_PROXY=\"$PROXY_URL\"" \
+        '    export http_proxy="$HTTP_PROXY"' \
+        '    export https_proxy="$HTTPS_PROXY"' \
+        '    export NO_PROXY="localhost,127.0.0.1,::1"' \
+        '    export no_proxy="$NO_PROXY"' \
+        'else'
+    # POSIX-compatible snippets also work when .profile is sourced by /bin/sh.
+    for variable in HTTP_PROXY HTTPS_PROXY http_proxy https_proxy; do
+        printf '    case "${%s:-}" in\n        ' "$variable"
+        separator=""
+        for url in "${MANAGED_PROXY_URLS[@]}"; do
+            printf "%s'%s'" "$separator" "$url"
+            separator='|'
+        done
+        printf ')\n            unset %s\n' "$variable"
+        printf '%s\n' \
+            '            [ "${NO_PROXY:-}" != "localhost,127.0.0.1,::1" ] || unset NO_PROXY' \
+            '            [ "${no_proxy:-}" != "localhost,127.0.0.1,::1" ] || unset no_proxy' \
+            '            ;;' '    esac'
+    done
+    printf '%s\n' 'fi'
 }
 
 write_proxy_block() {
@@ -124,8 +196,6 @@ write_proxy_block() {
     destination="$(resolve_startup_file "$file")" || return 32
     touch "$file"
 
-    # Do not risk deleting the rest of a startup file if a previous write
-    # was interrupted and left only one of the manager-owned markers.
     has_start=0
     has_end=0
     if grep -Fqx "$START_MARKER" "$file"; then has_start=1; fi
@@ -137,25 +207,9 @@ write_proxy_block() {
 
     startup_tmp="$(mktemp "$(dirname "$destination")/.autodl-proxy.XXXXXX")"
     {
-        printf '%s\n' \
-            "$START_MARKER" \
-            "if bash -c 'exec 9<>/dev/tcp/127.0.0.1/$PROXY_PORT' >/dev/null 2>&1; then" \
-            "    export HTTP_PROXY=\"$PROXY_URL\"" \
-            "    export HTTPS_PROXY=\"$PROXY_URL\"" \
-            '    export http_proxy="$HTTP_PROXY"' \
-            '    export https_proxy="$HTTPS_PROXY"' \
-            '    export NO_PROXY="localhost,127.0.0.1,::1"' \
-            '    export no_proxy="$NO_PROXY"' \
-            'else' \
-            "    [ \"\${HTTP_PROXY:-}\" != \"$PROXY_URL\" ] || unset HTTP_PROXY" \
-            "    [ \"\${HTTPS_PROXY:-}\" != \"$PROXY_URL\" ] || unset HTTPS_PROXY" \
-            "    [ \"\${http_proxy:-}\" != \"$PROXY_URL\" ] || unset http_proxy" \
-            "    [ \"\${https_proxy:-}\" != \"$PROXY_URL\" ] || unset https_proxy" \
-            '    [ "${NO_PROXY:-}" != "localhost,127.0.0.1,::1" ] || unset NO_PROXY' \
-            '    [ "${no_proxy:-}" != "localhost,127.0.0.1,::1" ] || unset no_proxy' \
-            'fi' \
-            'case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac' \
-            "$END_MARKER"
+        printf '%s\n' "$START_MARKER"
+        emit_proxy_environment
+        printf '%s\n' 'case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac' "$END_MARKER"
         awk -v start="$START_MARKER" -v end="$END_MARKER" '
             $0 == start { skip=1; next }
             $0 == end   { skip=0; next }
@@ -168,7 +222,7 @@ write_proxy_block() {
 
 # Keep a PATH entry before the non-interactive early-return in common
 # .bashrc files (the proxy block above does this), and add a second,
-# dedicated PATH block at the END so Conda initialization cannot override it.
+# block at the end so login scripts cannot overwrite the proxy used by Codex.
 write_codex_path_block() {
     file="$1"
     destination="$(resolve_startup_file "$file")" || return 32
@@ -191,19 +245,28 @@ write_codex_path_block() {
         !skip       { print }
     ' "$file" > "$startup_tmp"
 
-    if [ -s "$startup_tmp" ]; then
-        printf '\n' >> "$startup_tmp"
-    fi
-    printf '%s\n' \
-        "$PATH_START_MARKER" \
-        'case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac' \
-        "$PATH_END_MARKER" >> "$startup_tmp"
+    {
+        printf '%s\n' "$PATH_START_MARKER"
+        emit_proxy_environment
+        printf '%s\n' 'case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac' "$PATH_END_MARKER"
+    } >> "$startup_tmp"
 
     write_atomically "$destination" "$startup_tmp"
 }
 
 # Migrate only exact unmarked exports from older toolkit releases. Keep all
 # unrelated user shell configuration intact, including custom proxy URLs.
+if [ "${AUTODL_REQUIRE_PROXY:-0}" = 1 ] && ! proxy_port_open; then
+    echo "[ERROR] 远端备用代理端口 $PROXY_PORT 已断开。请在工作台重新连接实例后继续初始化。"
+    exit 23
+fi
+
+# Collect ownership before rewriting any block or removing legacy export lines.
+MANAGED_PROXY_URLS=("$PROXY_URL")
+while IFS= read -r managed_url; do
+    [ "$managed_url" = "$PROXY_URL" ] || MANAGED_PROXY_URLS+=("$managed_url")
+done < <(read_managed_proxy_urls | LC_ALL=C sort -u)
+
 for startup_file in "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
     remove_legacy_proxy_lines "$startup_file"
 done
@@ -394,27 +457,30 @@ fi
 verify_codex_in_shell() {
     label="$1"
     shift
-    # A user .bashrc that blocks (for example an interactive prompt) must not
-    # stall the whole initialization; bound each probe when timeout(1) exists.
+    # Verify the exports from a fresh shell, without inheriting our own proxy.
+    probe='command -v codex >/dev/null || exit 1
+        printf "AUTODL_CODEX_FOUND\n"
+        [ "$HTTP_PROXY" = "$1" ] && [ "$HTTPS_PROXY" = "$1" ] &&
+        [ "$http_proxy" = "$1" ] && [ "$https_proxy" = "$1" ] &&
+        printf "AUTODL_CODEX_PROXY_OK\n"'
+    check=(env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy "$@" "$probe" bash "$PROXY_URL")
     if command -v timeout >/dev/null 2>&1; then
-        output="$(timeout 10 "$@" 2>/dev/null || true)"
+        output="$(timeout 10 "${check[@]}" 2>/dev/null || true)"
     else
-        output="$("$@" 2>/dev/null || true)"
+        output="$("${check[@]}" 2>/dev/null || true)"
     fi
-    resolved="$(printf '%s\n' "$output" | awk 'NF { last=$0 } END { print last }')"
-
-    if [ -n "$resolved" ]; then
-        echo "[OK] $label 可以找到 Codex：$resolved"
-        return 0
+    if grep -Fxq AUTODL_CODEX_PROXY_OK <<< "$output"; then
+        echo "[OK] $label 可以找到 Codex，代理环境指向 $PROXY_URL。"
+    elif grep -Fxq AUTODL_CODEX_FOUND <<< "$output"; then
+        echo "[WARN] $label 可以找到 Codex，但未取得当前端口 $PROXY_PORT 的完整代理环境。"
+    else
+        echo "[WARN] $label 未能验证 Codex，请检查对应 Shell 启动文件。"
     fi
-
-    echo "[WARN] $label 暂时无法找到 Codex；请检查对应 Shell 启动文件。"
-    return 1
 }
 
-echo "[INFO] 验证新 Shell 会话中的 Codex PATH..."
-verify_codex_in_shell "交互式 Bash" bash -ic 'command -v codex' || true
-verify_codex_in_shell "登录 Bash" bash -lc 'command -v codex' || true
+echo "[INFO] 验证新 Shell 会话中的 Codex PATH 和代理环境..."
+verify_codex_in_shell "交互式 Bash" bash -ic
+verify_codex_in_shell "登录 Bash" bash -lc
 
 if command -v nvidia-smi >/dev/null 2>&1; then
     echo "[INFO] GPU 信息："

@@ -102,6 +102,8 @@
   "继续任务": "Resume task",
   "手动核对": "Manual verification",
   "已核对，结束任务": "Finish after verification",
+  "取消": "Cancel",
+  "结束本地任务": "End local task",
   "提交时的提示": "Submission details",
   "正在等待新实例出现在列表中，稍后自动核对。": "Waiting for the new instance to appear. Verification will run again shortly.",
   "克隆响应只包含源实例 ID，目标实例仍须核对。": "The clone response contained only the source instance ID. The target still needs verification.",

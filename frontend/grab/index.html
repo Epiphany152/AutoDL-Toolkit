@@ -64,4 +64,12 @@
 <dt id="idLabel" hidden><span data-i18n>实例 ID</span></dt><dd id="instance"></dd></dl>
 <div class="controls"><button id="stop" hidden><span data-i18n>停止任务</span></button><button id="resume" hidden><span data-i18n>继续任务</span></button><button id="resolve" hidden><span data-i18n>已核对，结束任务</span></button></div>
 <a href="https://www.autodl.com/console/instance/list" target="_blank" rel="noreferrer"><span data-i18n>前往我的实例 ↗</span></a></section></section>
-</main></body></html>
+</main>
+<dialog id="reviewDialog" aria-labelledby="reviewTitle" aria-describedby="reviewPrompt reviewOrder">
+<form method="dialog">
+<h2 id="reviewTitle" data-i18n>已核对，结束任务</h2>
+<p id="reviewPrompt" data-i18n>已在「我的实例」核对本次订单，结束本地任务？已提交的订单仍可能生效。</p>
+<p id="reviewOrder"></p>
+<div class="controls"><button value="cancel" autofocus data-i18n>取消</button><button type="button" id="confirmReview" class="primary" data-i18n>结束本地任务</button></div>
+</form></dialog>
+</body></html>

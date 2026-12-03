@@ -581,26 +581,83 @@
 }
 .ssh-page .feedback:empty { display: none; }
 
-/* 用模式 1 删除实例后仍留在后台的隧道：给出可见入口，避免只能靠任务管理器处理。 */
-.ssh-page .orphan-note {
-  display: flex;
-  flex-wrap: wrap;
+.ssh-page .saved-notice {
+  --notice-ink: #425e52;
+  --notice-bg: #f0f5f2;
+  --notice-edge: #bfcec5;
+  --notice-mark: "i";
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 9px 11px;
+  gap: 7px;
+  min-height: 34px;
   margin-top: 8px;
-  border: 1px solid #ecdcbe;
-  border-left: 3px solid #c08c3a;
-  border-radius: 9px;
-  color: #765a2b;
-  background: #fcf8ef;
-  font-size: 12.5px;
-  line-height: 1.5;
+  padding: 5px 9px;
+  border: 1px solid var(--notice-edge);
+  border-inline-start: 3px solid var(--notice-ink);
+  border-radius: 8px;
+  color: var(--notice-ink);
+  background: var(--notice-bg);
+  font-size: 13px;
+  line-height: 1.45;
   animation: ssh-rise .2s var(--ssh-ease) both;
 }
-.ssh-page .orphan-note span { min-width: 0; overflow-wrap: anywhere; }
-.ssh-page .orphan-note button { flex: none; min-height: 30px; padding: 4px 10px; }
+.ssh-page .saved-notice[data-tone="ok"] {
+  --notice-ink: #206446;
+  --notice-bg: #edf7ef;
+  --notice-edge: #a9cbaf;
+  --notice-mark: "✓";
+}
+.ssh-page .saved-notice[data-tone="warn"] {
+  --notice-ink: #805018;
+  --notice-bg: #fff2d8;
+  --notice-edge: #d7b477;
+  --notice-mark: "!";
+}
+.ssh-page .saved-notice[data-tone="fail"] {
+  --notice-ink: #933e32;
+  --notice-bg: #fff0eb;
+  --notice-edge: #d8a59c;
+  --notice-mark: "×";
+}
+.ssh-page .notice-mark {
+  display: grid;
+  width: 16px;
+  height: 16px;
+  place-items: center;
+  border: 1.5px solid currentColor;
+  border-radius: 50%;
+  font: 700 12px/1 var(--font-sans);
+}
+.ssh-page .notice-mark::before { content: var(--notice-mark); }
+.ssh-page :is(#listFeedback, #orphanText) { white-space: pre-line; overflow-wrap: anywhere; }
+.ssh-page #orphanText { font-weight: 680; }
+.ssh-page .saved-notice button {
+  min-height: 30px;
+  padding: 4px 9px;
+  border: 1px solid var(--notice-ink);
+  border-radius: 6px;
+  color: #fff;
+  background: var(--notice-ink);
+  font-size: 12px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.ssh-page .saved-notice button:hover:enabled { filter: brightness(.88); }
+.ssh-page #dismissListFeedback {
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0;
+  border: 0;
+  color: var(--notice-ink);
+  background: transparent;
+  font-size: 17px;
+}
+.ssh-page #dismissListFeedback:hover { background: #f5d8d1; }
+@media (pointer: coarse) {
+  .ssh-page .saved-notice button { min-height: 44px; }
+  .ssh-page #dismissListFeedback { min-width: 44px; min-height: 44px; }
+}
 
 .ssh-page .instances {
   position: relative;

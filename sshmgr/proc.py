@@ -94,10 +94,13 @@ def stream(args, on_line, reporter, timeout):
 
 
 def ssh_args(instance, batch=True, tty=False, *, accept_new=True):
-    """与 PowerShell 版 Get-SshCommonArgs 相同的 ssh 参数。"""
+    """Toolkit 自行指定目标、身份和转发，仍使用 OpenSSH 的标准 known_hosts。"""
     return [
+        "-F", "none",
         "-p", str(instance.port),
         "-i", str(instance.identity_path),
+        # 如果 -i 指定的文件已丢失，OpenSSH 会忽略它并尝试默认密钥。
+        "-o", "IdentityFile=none",
         "-o", "IdentitiesOnly=yes",
         "-o", "StrictHostKeyChecking=accept-new" if accept_new else "StrictHostKeyChecking=yes",
         "-o", "ConnectTimeout=15",

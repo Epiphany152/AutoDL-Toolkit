@@ -89,8 +89,7 @@ def alias_target():
 
 def points_to(instance):
     target = alias_target()
-    return bool(target and target[0].casefold() == instance.user.casefold()
-                and target[1].casefold() == instance.host.casefold() and target[2] == int(instance.port))
+    return bool(target and target[0] == instance.user and instance.same_address(target[1], target[2]))
 
 
 def remove_alias_for(instance, reporter):

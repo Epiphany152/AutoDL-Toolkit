@@ -50,6 +50,44 @@ class SavedFeedbackTests(unittest.TestCase):
         asset = "ssh/index.html" if url.path == "/ssh" else url.path.removeprefix("/assets/")
         route.fulfill(path=FRONTEND / asset)
 
+    def test_login_codes_are_clickable_but_excluded_from_copied_logs(self):
+        page = self.page
+        page.evaluate("""Object.defineProperty(navigator, 'clipboard', {
+            value: {writeText: async text => { window.copied = text; }}
+        })""")
+        job = {"id": "device-login", "title": "登录", "state": "running", "events": []}
+        lines = [
+            ("secret", "Open https://auth.example.invalid/device?ref=TEST-LINK and enter this one-time code: ABCD-EFGH to continue."),
+            ("secret", "设备验证码：728492。"),
+            ("secret", "Enter the one-time code:"),
+            ("secret", "J7K9P2"),
+            ("secret", "Future login output: fixture/opaque!"),
+            ("info", "再次使用 ABCD-EFGH、728492 和 J7K9P2"),
+        ]
+        job["events"] = [{"seq": i, "level": level, "text": text, "time": "12:00:00"}
+                         for i, (level, text) in enumerate(lines, 1)]
+        self.responses["job"] = (200, {"job": job})
+        page.evaluate("data => SSH.showJob(data)", job)
+        buttons = page.locator("#log .device-code-copy")
+        self.assertIn("to continue.", page.locator("#log li").first.inner_text())
+        link = page.locator("#log li a").first
+        self.assertEqual(link.get_attribute("href"), "https://auth.example.invalid/device?ref=TEST-LINK")
+        for code in ("ABCD-EFGH", "728492", "J7K9P2"):
+            buttons.filter(has_text=code).click(timeout=3000)
+            self.assertEqual(page.evaluate("window.copied"), code)
+        page.locator("#copyLog").click()
+        copied = page.evaluate("window.copied")
+        for value in ("ABCD-EFGH", "728492", "J7K9P2", "fixture/opaque!", "TEST-LINK"):
+            self.assertNotIn(value, copied)
+        self.assertIn("再次使用 「已隐藏」、「已隐藏」 和 「已隐藏」", copied)
+
+        page.locator("#clearLog").click()
+        job["events"] = [{"seq": 7, "level": "info", "text": "结束 ABCD-EFGH", "time": "12:00:01"}]
+        self.responses["job"] = (200, {"job": job})
+        page.evaluate("data => SSH.showJob(data)", job)
+        page.locator("#copyLog").click()
+        self.assertEqual(page.evaluate("window.copied"), "[12:00:01] 结束 「已隐藏」")
+
     def test_card_distinguishes_local_process_and_remote_proxy_after_reconnect(self):
         self.row.get_by_role("button", name="连接信息").click()
         details = self.row.locator(".instance-info")
@@ -68,13 +106,14 @@ class SavedFeedbackTests(unittest.TestCase):
         expect(remote_address).to_have_text("127.0.0.1:17897")
         expect(local_address).to_have_text("127.0.0.1:7897")
 
-    def test_tunnel_warning_replaced_by_error_gets_new_three_seconds(self):
+    def test_stop_warning_expires_but_action_failure_remains_until_dismissed(self):
         self.responses["tunnel/stop"] = (200, {"stopped": False, "messages": [
             {"level": "warn", "text": "没有找到管理器为该实例启动、且仍在运行的隧道进程。"}]})
         stop = self.row.get_by_role("button", name="停止隧道")
         feedback = self.page.locator("#listFeedback")
         stop.click()
         expect(feedback).to_contain_text("没有找到")
+        expect(self.page.locator("#listNotice")).to_have_attribute("data-tone", "warn")
         self.page.clock.fast_forward(3000)
         expect(feedback).to_be_hidden()
 
@@ -84,10 +123,78 @@ class SavedFeedbackTests(unittest.TestCase):
         self.responses["tunnel/stop"] = (409, {"detail": "无法停止隧道"})
         stop.click()
         expect(feedback).to_have_text("无法停止隧道")
-        self.page.clock.fast_forward(2999)
+        expect(self.page.locator("#listNotice")).to_have_attribute("data-tone", "fail")
+        self.page.clock.fast_forward(6000)
         expect(feedback).to_be_visible()
-        self.page.clock.fast_forward(1)
+        self.page.get_by_role("button", name="关闭操作提示").press("Enter")
         expect(feedback).to_be_hidden()
+        expect(self.page.get_by_role("button", name="刷新")).to_be_focused()
+
+    def test_orphan_notice_uses_only_the_action_shown_and_survives_transient_feedback(self):
+        data = self.responses["instances"][1]
+        stale = {"name": "expired.pid", "pid": None, "running": False}
+        live = {"name": "running.pid", "pid": 4820, "running": True}
+        data["orphans"] = [stale]
+        self.page.evaluate("SSH.loadInstances()")
+        notice = self.page.locator("#orphanNotice")
+        button = notice.get_by_role("button")
+        expect(notice).to_contain_text("1 条过期隧道记录待清理")
+        expect(button).to_have_text("清理记录")
+        for width in (1440, 320):
+            self.page.set_viewport_size({"width": width, "height": 900})
+            box = notice.bounding_box()
+            label = self.page.locator("#orphanText").bounding_box()
+            action = button.bounding_box()
+            self.assertLessEqual(box["height"], 56)
+            self.assertLessEqual(label["x"] + label["width"], action["x"])
+            self.assertLessEqual(action["x"] + action["width"], box["x"] + box["width"])
+        calls = []
+
+        def cleanup(route):
+            path = urlsplit(route.request.url).path
+            calls.append((route.request.method, path))
+            data["orphans"] = [live] if path.endswith("/clean") else []
+            route.fulfill(json={"messages": [{"level": "ok", "text": "清理完成"}]})
+
+        self.page.route("**/api/ssh/orphans/*", cleanup)
+        button.press("Enter")
+        feedback = self.page.locator("#listFeedback")
+        expect(feedback).to_have_text("清理完成")
+        expect(self.page.locator("#listNotice")).to_have_attribute("data-tone", "ok")
+        expect(button).to_have_text("停止并清理")
+        expect(notice).to_contain_text("1 条遗留隧道仍在运行（PID 4820）")
+        self.page.clock.fast_forward(3000)
+        expect(feedback).to_be_hidden()
+        expect(notice).to_be_visible()
+
+        data["orphans"].append(stale)
+        self.page.evaluate("SSH.loadInstances()")
+        expect(notice).to_contain_text("PID 4820），1 条过期隧道记录待清理")
+        button.click()
+        expect(notice).to_be_hidden()
+        self.assertEqual(calls, [("POST", "/api/ssh/orphans/clean"), ("POST", "/api/ssh/orphans/stop")])
+
+        data["orphans"] = [{"name": "unknown.pid", "pid": None, "running": False, "status_unknown": True}]
+        self.page.evaluate("SSH.loadInstances()")
+        expect(notice).to_contain_text("1 条隧道记录状态待核实")
+        expect(notice.get_by_role("button")).to_have_count(0)
+
+    def test_poll_during_cleanup_keeps_button_disabled_and_failure_can_be_retried(self):
+        self.responses["instances"][1]["orphans"] = [{"name": "expired.pid", "pid": None, "running": False}]
+        self.page.evaluate("SSH.loadInstances()")
+        pending = []
+        self.page.route("**/api/ssh/orphans/clean", lambda route: pending.append(route))
+        button = self.page.get_by_role("button", name="清理记录")
+        button.click()
+        self.page.evaluate("SSH.loadInstances()")
+        expect(button).to_be_disabled()
+        expect(button).to_have_attribute("aria-busy", "true")
+        pending.pop().fulfill(status=409, json={"detail": "清理失败，请重试"})
+        expect(self.page.locator("#listFeedback")).to_have_text("清理失败，请重试")
+        expect(button).to_be_enabled()
+        self.page.clock.fast_forward(4000)
+        expect(self.page.get_by_role("button", name="关闭操作提示")).to_be_visible()
+        expect(button).to_be_visible()
 
     def test_terminal_result_survives_redraw_until_original_deadline(self):
         feedback = self.row.locator(".terminal-feedback")

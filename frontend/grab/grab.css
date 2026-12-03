@@ -26,6 +26,17 @@ label, #gpu legend { font-size: 14px; font-weight: 600; }
 #feedback { margin-top: 12px; padding: 9px 12px; background: var(--success-soft); border-radius: 6px; color: #235c46; font-size: 14px; white-space: pre-line; overflow-wrap: anywhere; }
 #feedback.error { background: var(--danger-soft); color: var(--danger); }
 #feedback:empty { display: none; }
+#reviewDialog { width: min(28rem, calc(100vw - 32px)); padding: 20px; }
+#reviewDialog p { margin-top: 10px; }
+#reviewOrder { font-family: var(--font-mono); overflow-wrap: anywhere; }
+button.is-loading::before {
+  content: ""; width: .8em; height: .8em; margin-inline-end: .45em;
+  border: 2px solid currentColor; border-inline-end-color: transparent; border-radius: 50%;
+}
+@media (prefers-reduced-motion: no-preference) {
+  button.is-loading::before { animation: grab-spin .75s linear infinite; }
+  @keyframes grab-spin { to { transform: rotate(1turn); } }
+}
 
 #phase { display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: 99px; background: #eff2f0; color: #53645e; font-size: 12px; font-weight: 600; }
 #phase::before { content: ""; width: 7px; height: 7px; border-radius: 50%; flex: none; background: currentColor; }

@@ -4,10 +4,12 @@
 以及 hub 的页面与静态资源。直接调用 ASGI 应用，不引入 httpx / TestClient 依赖。
 """
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import json
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -183,17 +185,16 @@ class ApiTests(TempPaths):
         self.assertEqual(self.request("POST", path, move, PANEL)[0], 200)
         self.assertEqual(names(), ["C", "A", "B"])
         self.seed("D", "d.example.com")
-        self.seed("A", "changed.example.com")
-        self.assertEqual(names(), ["D", "C", "A", "B"])
+        self.seed("A2", "a.example.com")
+        self.assertEqual(names(), ["D", "C", "A2", "B"])
         self.assertEqual(self.request("POST", path, move, PANEL)[0], 409)  # old A is no longer current
         move.update(instance_id=store.instance_id(store.find_instance("c.example.com", 1000)), placement="after")
         self.assertEqual(self.request("POST", path, move, PANEL)[0], 200)
-        self.assertEqual(names(), ["D", "A", "B", "C"])
+        self.assertEqual(names(), ["D", "A2", "B", "C"])
 
     def test_terminal_uses_clicked_record_even_with_duplicate_addresses_and_another_alias(self):
-        self.seed("First")
         second = self.seed("Second", "b.example.com", 2000)
-        self.seed("First", "b.example.com", 2000)
+        store._write_instances([replace(second, name="First"), second])
         sshconfig.update_alias(self.seed("Other", "other.example.com", 3000), Reporter())
         rows = self.request("GET", "/api/ssh/instances")[2]["instances"]
         ids = {row["name"]: row["terminal_id"] for row in rows}
@@ -265,14 +266,15 @@ class ApiTests(TempPaths):
         instance = self.seed()
         target = {"instance_id": store.instance_id(instance), "reauthenticate": True}
         path = "/api/ssh/jobs/auth"
-        with patch.object(JOBS, "start", wraps=JOBS.start) as start, patch.object(flows, "change_auth") as change:
+        with patch.object(flows, "change_auth") as change:
             for invalid in ({"mode": "auto"}, {"mode": "api_key", "base_url": "https://mock.invalid/v1", "api_key": "fixture"}):
                 self.assertEqual(self.request("POST", path, {**target, "auth": invalid}, PANEL)[0], 400)
             body = {**target, "auth": {"mode": "chatgpt"}}
             self.assertEqual(self.request("POST", path, {**body, "reauthenticate": "false"}, PANEL)[0], 422)
-            start.assert_not_called()
+            self.assertIsNone(JOBS.current)
             self.assertEqual(self.request("POST", path, body, PANEL)[0], 200)
-            self.assertEqual(start.call_args.args[2:], (change, instance, api.AuthChoice(mode="chatgpt"), True))
+            JOBS._worker.join(5)
+            change.assert_called_once_with(JOBS.current, instance, api.AuthChoice(mode="chatgpt"), True)
 
     def test_post_with_panel_header_and_same_origin_is_allowed(self):
         with patch.object(flows, "initialize", lambda job, *args: job.info("完成")):
@@ -328,6 +330,43 @@ class ApiTests(TempPaths):
         self.assertEqual(status, 404)
         self.assertIn("没有找到", payload["detail"])
 
+    def test_connect_reserves_the_record_from_lookup_until_the_worker_finishes(self):
+        instance = self.seed()
+        target = api.Target(host=instance.host, port=instance.port, name=instance.name)
+        read, resume, working, finish = (threading.Event() for _ in range(4))
+        lookup = api._instance_or_404
+
+        def pause_after_read(request):
+            item = lookup(request)
+            read.set()
+            self.assertTrue(resume.wait(10))
+            return item
+
+        def connect(job, item):
+            working.set()
+            if finish.wait(10):
+                store.save_instance(item, job)
+
+        with patch.object(api, "_instance_or_404", side_effect=pause_after_read) as resolve, \
+                patch.object(flows, "connect_saved", side_effect=connect), ThreadPoolExecutor(1) as pool:
+            request = pool.submit(api.start_connect, target)
+            try:
+                self.assertTrue(read.wait(10))
+                resolve.side_effect = lookup  # Only the connecting thread pauses.
+                self.assertEqual(self.delete(instance, 1)[0], 409)
+                resume.set()
+                request.result(timeout=10)
+                self.assertTrue(working.wait(10))
+                self.assertEqual(self.delete(instance, 1)[0], 409)
+            finally:
+                resume.set()
+                finish.set()
+                request.result(timeout=10)
+                JOBS._worker.join(10)
+        self.assertEqual(self.delete(instance, 1)[0], 200)
+        self.assertEqual(self.request("POST", "/api/ssh/jobs/connect", target.model_dump(), PANEL)[0], 404)
+        self.assertEqual(store.load_instances(), [])
+
     def test_bad_ssh_command_returns_400(self):
         status, _, _ = self.request("POST", "/api/ssh/jobs/init",
                                     {"mode": "new", "command": "hello", "name": ""}, PANEL)
@@ -374,9 +413,9 @@ class ApiTests(TempPaths):
                 self.assertIs(result["stopped"], stopped)
 
     def test_tunnel_actions_require_an_unambiguous_current_instance(self):
-        self.seed("First")
         second = self.seed("Second", "b.example.com", 2000)
-        first = self.seed("First", second.host, second.port)
+        first = replace(second, name="First")
+        store._write_instances([first, second])
         address = {"host": second.host.upper(), "port": second.port}
         with patch.object(api, "stop_tunnel", return_value=True) as stop:
             for path, extra in (("/api/ssh/tunnel/stop", {}), ("/api/ssh/jobs/connect", {}),
@@ -392,6 +431,23 @@ class ApiTests(TempPaths):
             self.assertEqual(self.request("POST", path, {**address, "name": first.name}, PANEL)[0], 404)
             self.assertEqual(self.request("POST", path, address, PANEL)[0], 200)
             self.assertEqual(stop.call_count, 2)
+
+    def test_card_actions_distinguish_accounts_with_the_same_address_and_label(self):
+        first = self.seed()
+        second = replace(first, user="Root")
+        store.save_instance(second, Reporter())
+        target = {"host": first.host, "port": first.port, "name": first.name}
+        selected = {**target, "instance_id": store.instance_id(second)}
+        sshconfig.update_alias(first, Reporter())
+        with patch.object(api, "stop_tunnel", return_value=False) as stop:
+            self.assertEqual(self.request("POST", "/api/ssh/tunnel/stop", target, PANEL)[0], 409)
+            self.assertEqual(self.request("POST", "/api/ssh/tunnel/stop", selected, PANEL)[0], 200)
+            self.assertEqual(stop.call_args.args[0], second)
+            self.assertEqual(self.request("POST", "/api/ssh/instances/delete", {**selected, "mode": 3}, PANEL)[0], 200)
+            self.assertEqual(self.request("POST", "/api/ssh/instances/delete", {**selected, "mode": 1}, PANEL)[0], 404)
+            self.assertEqual(self.request("POST", "/api/ssh/jobs/connect", selected, PANEL)[0], 404)
+        self.assertEqual(store.load_instances(), [first])
+        self.assertTrue(sshconfig.points_to(first))
 
     def test_delete_mode_2_stops_tunnel_and_keeps_ssh_config(self):
         instance = self.seed()
@@ -478,33 +534,40 @@ class ApiTests(TempPaths):
         self.assertNotIn("RemoteProxyPort", saved.to_record())
         saved.remote_proxy_port = 27102
         store.save_instance(saved, Reporter())
-        with patch.object(flows, "require_tools"), patch.object(flows, "authenticate"), \
+        reporter = Reporter()
+        with patch.object(reporter, "confirm", return_value=True) as confirm, \
+                patch.object(flows, "require_tools"), patch.object(flows, "authenticate"), \
                 patch.object(flows, "complete_setup") as setup:
-            flows.initialize(Reporter(), "clone", saved.user, saved.host, 2222, saved.name)
+            flows.initialize(reporter, "clone", saved.user, saved.host, 2222, saved.name)
+        confirm.assert_called_once()
+        self.assertEqual(setup.call_args.kwargs["replace_id"], store.instance_id(saved))
         updated = setup.call_args.args[0]
         self.assertEqual((updated.proxy_port, updated.remote_port), (7898, 27102))
         for invalid in (0, 65536):
             with self.subTest(port=invalid), self.assertRaisesRegex(Failure, "远端代理端口"):
                 replace(saved, remote_proxy_port=invalid).validate()
 
-    def test_stop_orphans_endpoint(self):
+    def test_orphan_actions_pass_the_requested_scope(self):
         self.seed()
-        with patch.object(api, "stop_orphans", return_value=1) as stop:
-            status, _, _ = self.request("POST", "/api/ssh/orphans/stop", {}, PANEL)
-        self.assertEqual(status, 200)
-        stop.assert_called_once()
+        for action, records_only in (("clean", True), ("stop", False)):
+            with self.subTest(action=action), patch.object(api, "stop_orphans") as stop:
+                status, _, _ = self.request("POST", f"/api/ssh/orphans/{action}", {}, PANEL)
+                self.assertEqual(status, 200)
+                stop.assert_called_once()
+                self.assertIs(stop.call_args.kwargs["records_only"], records_only)
 
     def test_tunnel_cleanup_reserves_the_manager_until_the_pid_records_are_updated(self):
         item = self.seed()
         target = {"name": item.name, "host": item.host, "port": item.port}
 
-        def check_reservation(*args):
+        def check_reservation(*args, **kwargs):
             with self.assertRaises(Failure), JOBS.while_idle():
                 self.fail("Concurrent SSH work was admitted during tunnel cleanup")
             return True
 
         for path, function, body in (("/api/ssh/tunnel/stop", "stop_tunnel", target),
-                                     ("/api/ssh/orphans/stop", "stop_orphans", {})):
+                                     ("/api/ssh/orphans/stop", "stop_orphans", {}),
+                                     ("/api/ssh/orphans/clean", "stop_orphans", {})):
             with self.subTest(path=path), patch.object(api, function, side_effect=check_reservation) as stop:
                 with JOBS.while_idle():
                     self.assertEqual(self.request("POST", path, body, PANEL)[0], 409)

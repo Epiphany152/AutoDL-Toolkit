@@ -48,18 +48,31 @@ function resizeCard(card, update) {
 
 const SAVED_FEEDBACK_MS = 3000;
 let listFeedbackTimer;
+function showListFeedback(text, tone = "info", autoHide = tone !== "fail") {
+  const notice = $("listNotice");
+  clearTimeout(listFeedbackTimer);
+  resizeCard($("savedCard"), () => {
+    notice.dataset.tone = tone;
+    notice.hidden = !text;
+    $("listFeedback").textContent = text || "";
+    $("dismissListFeedback").hidden = !text || autoHide;
+  });
+  if (text && autoHide) listFeedbackTimer = setTimeout(() => showListFeedback(""), SAVED_FEEDBACK_MS);
+}
+
 SSH.feedback = (id, text, error = false) => {
+  if (id === "listFeedback") return showListFeedback(text, error ? "fail" : "info");
   const node = $(id);
-  if (id === "listFeedback") {
-    clearTimeout(listFeedbackTimer);
-    if (text) listFeedbackTimer = setTimeout(() => SSH.feedback(id, ""), SAVED_FEEDBACK_MS);
-  }
   resizeCard(node.closest("#savedCard, #initCard"), () => {
     node.textContent = text || "";
     node.classList.toggle("error", Boolean(error));
   });
 };
 SSH.messagesText = messages => (messages || []).map(message => message.text).join("\n");
+function showListMessages(messages) {
+  const tone = ["fail", "warn", "ok"].find(level => messages?.some(message => message.level === level)) || "info";
+  showListFeedback(SSH.messagesText(messages), tone);
+}
 
 let copyFeedbackTimer;
 function copyButton(label, value, className = "copy-value") {
@@ -99,7 +112,9 @@ SSH.infoRows = rows => {
 SSH.setBusy = busy => {
   SSH.busy = busy;
   updateInitAction();
-  $("stopOrphans").disabled = busy;
+  const cleanup = $("stopOrphans");
+  cleanup.disabled = busy || cleanup.getAttribute("aria-busy") === "true";
+  renderOrphans();
   document.querySelectorAll("#instances button:is([data-act=connect], [data-act=auth], [data-act=stop], [data-act=delete])")
     .forEach(button => { button.disabled = busy; });
 };
@@ -259,23 +274,31 @@ function renderInstances() {
     const row = list.querySelector(`li[data-terminal-id="${CSS.escape(focusedRow.dataset.terminalId)}"]`);
     row?.querySelectorAll("button")[buttonIndex]?.focus({preventScroll: true});
   }
-  renderOrphans();
   SSH.setBusy(SSH.busy);
 }
 
 function renderOrphans() {
   const notice = $("orphanNotice");
-  const orphans = SSH.busy ? [] : (SSH.orphans || []);
-  const running = orphans.filter(item => item.running).length;
-  notice.hidden = orphans.length === 0;
-  if (!orphans.length) {
-    $("orphanText").textContent = "";
-    return;
+  const orphans = SSH.orphans || [];
+  notice.hidden = SSH.busy || !orphans.length;
+  if (notice.hidden) return;
+  const running = orphans.filter(item => item.running);
+  const unknown = orphans.filter(item => item.status_unknown).length;
+  const stale = orphans.length - running.length - unknown;
+  const parts = [];
+  if (running.length) {
+    const pids = running.filter(item => item.pid).map(item => `PID ${item.pid}`).join("、");
+    parts.push(`${running.length} 条遗留隧道仍在运行${pids ? `（${pids}）` : ""}`);
   }
-  const pids = orphans.filter(item => item.pid).map(item => `PID ${item.pid}`).join("、");
-  $("orphanText").textContent = running
-    ? `发现 ${running} 个仍在运行、但没有实例记录的隧道${pids ? `（${pids}）` : ""}，另有 ${orphans.length - running} 个过期记录。`
-    : `发现 ${orphans.length} 个过期的隧道记录。`;
+  if (stale) parts.push(`${stale} 条过期隧道记录待清理`);
+  if (unknown) parts.push(`${unknown} 条隧道记录状态待核实`);
+  const summary = parts.join("，");
+  if ($("orphanText").textContent !== summary) $("orphanText").textContent = summary;
+  const button = $("stopOrphans");
+  button.hidden = !running.length && !stale;
+  button.value = running.length ? "stop" : "clean";
+  const label = running.length ? "停止并清理" : "清理记录";
+  if (button.textContent !== label) button.textContent = label;
 }
 
 function syncInstances() {
@@ -304,7 +327,7 @@ SSH.loadInstances = async (manual = false) => {
   } catch (error) {
     if (request === listRequest) {
       // 连续的后台轮询失败只提示一次；手动刷新时仍反馈本次结果。
-      if (manual || error.message !== lastListError) SSH.feedback("listFeedback", error.message, true);
+      if (manual || error.message !== lastListError) showListFeedback(error.message, "fail", true);
       lastListError = error.message;
     }
   }
@@ -336,7 +359,7 @@ async function loadMeta() {
   } catch (error) {
     panel.textContent = error.message;
     panel.dataset.error = "true";
-    SSH.feedback("listFeedback", error.message, true);
+    showListFeedback(error.message, "fail", true);
   }
 }
 let loadingKeys = false, savedKeyName = "", keyToDelete = "";
@@ -428,7 +451,7 @@ $("instances").addEventListener("click", async event => {
   if (!button) return;
   const row = button.closest("li"), item = SSH.instances.find(record => record.terminal_id === row.dataset.terminalId);
   if (!item) return;
-  const target = {host: item.host, port: item.port, name: item.name}, act = button.dataset.act;
+  const target = {host: item.host, port: item.port, name: item.name, instance_id: item.terminal_id}, act = button.dataset.act;
   if (act === "info") {
     cancelAnimationFrame(infoScrollFrame);
     const panel = $(button.getAttribute("aria-controls"));
@@ -454,7 +477,7 @@ $("instances").addEventListener("click", async event => {
         if (current) current.tunnel = {running: false, pid: null};
         syncInstances();
       }
-      SSH.feedback("listFeedback", SSH.messagesText(response.messages));
+      showListMessages(response.messages);
       await SSH.loadInstances();
     }
   } catch (error) { SSH.feedback("listFeedback", error.message, true); }
@@ -633,7 +656,7 @@ $("deleteDialog").addEventListener("close", async () => {
     if (revoke) SSH.feedback("listFeedback", "正在连接服务器并撤销此实例的公钥…");
     const data = await SSH.api("/api/ssh/instances/delete", {host: item.host, port: item.port, name: item.name,
       mode, instance_id: item.terminal_id, revoke_key: revoke});
-    SSH.feedback("listFeedback", SSH.messagesText(data.messages));
+    showListMessages(data.messages);
   } catch (error) { SSH.feedback("listFeedback", error.message, true); }
   await SSH.loadInstances();
 });
@@ -649,16 +672,24 @@ $("openLog").addEventListener("click", async () => {
 });
 $("closeLog").addEventListener("click", () => $("logDialog").close());
 $("refresh").addEventListener("click", () => SSH.loadInstances(true));
+$("dismissListFeedback").addEventListener("click", () => {
+  showListFeedback("");
+  $("refresh").focus({preventScroll: true});
+});
 $("stopOrphans").addEventListener("click", async () => {
   const button = $("stopOrphans");
+  if (button.disabled) return;
+  const path = button.value === "stop" ? "/api/ssh/orphans/stop" : "/api/ssh/orphans/clean";
   button.disabled = true;
+  button.setAttribute("aria-busy", "true");
   SSH.feedback("listFeedback", "");
   try {
-    const data = await SSH.api("/api/ssh/orphans/stop", {});
-    SSH.feedback("listFeedback", SSH.messagesText(data.messages));
+    const data = await SSH.api(path, {});
+    showListMessages(data.messages);
   } catch (error) { SSH.feedback("listFeedback", error.message, true); }
   finally {
     await SSH.loadInstances();
+    button.removeAttribute("aria-busy");
     button.disabled = SSH.busy;
   }
 });

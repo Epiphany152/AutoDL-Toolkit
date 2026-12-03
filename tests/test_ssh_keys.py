@@ -54,7 +54,7 @@ class KeyLifecycleTests(TempPaths):
         self.real_revoke = keys.revoke_public_key
         self.enterContext(patch.object(keys, "revoke_public_key", side_effect=revoke))
         self.enterContext(patch.object(flows, "complete_setup",
-                                     side_effect=lambda inst, job, *args: store.save_instance(inst, job)))
+                                     side_effect=lambda inst, job, auth=None, **kw: store.save_instance(inst, job, **kw)))
 
     def initialize(self):
         flows.initialize(self.job, "new", "root", self.instance.host, 2222, "Box")
@@ -118,7 +118,8 @@ class KeyLifecycleTests(TempPaths):
 
     def test_other_host_with_same_name_does_not_revoke_keys(self):
         del self.files["A"]
-        flows.initialize(self.job, "clone", "root", "other.invalid", 22, "Box")
+        with patch.object(self.job, "confirm", return_value=True):
+            flows.initialize(self.job, "clone", "root", "other.invalid", 22, "Box")
         self.revoke.assert_not_called()
 
     def test_auth_probe_classifies_transport_and_authentication_separately(self):

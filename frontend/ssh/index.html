@@ -73,10 +73,15 @@
         </div>
         <ul id="instances" class="instances"></ul>
         <p id="empty" class="empty" hidden>还没有保存的实例。请先在「新实例 / 克隆实例」中填写 SSH 登录指令。</p>
-        <p id="listFeedback" class="feedback" role="status" aria-live="polite"></p>
-        <div id="orphanNotice" class="orphan-note" role="status" hidden>
-          <span id="orphanText"></span>
-          <button type="button" id="stopOrphans">停止并清理</button>
+        <div id="listNotice" class="saved-notice" hidden>
+          <span class="notice-mark" aria-hidden="true"></span>
+          <span id="listFeedback" role="status" aria-live="polite" aria-atomic="true"></span>
+          <button type="button" id="dismissListFeedback" aria-label="关闭操作提示" title="关闭操作提示" hidden>×</button>
+        </div>
+        <div id="orphanNotice" class="saved-notice" data-tone="warn" hidden>
+          <span class="notice-mark" aria-hidden="true"></span>
+          <strong id="orphanText" role="status" aria-live="polite" aria-atomic="true"></strong>
+          <button type="button" id="stopOrphans" aria-describedby="orphanText">清理记录</button>
         </div>
       </section>
 
@@ -100,7 +105,7 @@
           <label for="instanceName">显示名称
             <span class="icon-field">
               <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 4h9l9 9-8 8-10-10z"/><circle cx="8" cy="8" r="1"/></svg>
-              <input id="instanceName" type="text" maxlength="100" autocomplete="off" placeholder="默认 AutoDL-主机名">
+              <input id="instanceName" type="text" maxlength="100" autocomplete="off" placeholder="默认 AutoDL-用户名@主机名:端口">
             </span>
           </label>
           <div id="initAuth" class="auth-fields"></div>

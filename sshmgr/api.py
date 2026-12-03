@@ -21,7 +21,7 @@ from .config import SESSION_LOG, Failure, Reporter
 from .jobs import JOBS
 from .proc import tools
 from .sshconfig import points_to, remove_alias_for
-from .store import (find_instance, in_display_order, instance_id, load_instances, move_instance,
+from .store import (AmbiguousInstance, find_instance, in_display_order, instance_id, load_instances, move_instance,
                     parse_ssh_command, remove_instance, shares_authorization)
 from .tunnel import list_orphans, stop_orphans, stop_tunnel, tunnel_status
 
@@ -70,6 +70,7 @@ class Target(BaseModel):
     host: str = Field(min_length=1, max_length=255)
     port: int = Field(ge=1, le=65535)
     name: str | None = Field(default=None, max_length=100)  # 同地址有多条记录时用于精确定位
+    instance_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 class InitRequest(BaseModel):
@@ -82,7 +83,6 @@ class InitRequest(BaseModel):
 class DeleteRequest(Target):
     mode: Literal[1, 2, 3]
     revoke_key: bool = False
-    instance_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 class KeySelection(BaseModel):
@@ -128,26 +128,23 @@ def _fail(status, message):
     raise HTTPException(status_code=status, detail=message)
 
 
-def _instance_or_404(target, *, require_unique=True):
-    if require_unique:
-        matches = [item for item in load_instances() if item.same_address(target.host, target.port)
-                   and (not target.name or item.name.casefold() == target.name.casefold())]
-        if len(matches) > 1:
-            _fail(409, "该地址对应多个实例，无法确定隧道归属，请刷新列表并选择实例。")
-        instance = next(iter(matches), None)
-    else:
-        instance = find_instance(target.host, target.port, target.name)
+def _instance_or_404(target):
+    try:
+        instance = find_instance(target.host, target.port, target.name, record_id=target.instance_id)
+    except AmbiguousInstance as error:
+        _fail(409, str(error))
+    except Failure as error:
+        _fail(500, str(error))
     if instance is None:
         _fail(404, "没有找到该实例记录，请刷新列表。")
     return instance
 
 
 @contextmanager
-def _idle_tunnel_operation():
-    # 从查找实例或孤儿进程到清理 PID 全程占用任务锁，避免误操作刚启动的隧道。
+def _idle_ssh_operation():
     try:
-        with JOBS.while_idle():
-            yield
+        with JOBS.while_idle() as start_job:
+            yield start_job
     except Failure as error:
         _fail(409, str(error))
 
@@ -243,16 +240,18 @@ def start_init(request: InitRequest):
 
 @router.post("/jobs/connect")
 def start_connect(request: Target):
-    instance = _instance_or_404(request)
-    try:
-        job = JOBS.start("connect", f"连接已有实例：{instance.name}", flows.connect_saved, instance)
-    except Failure as error:
-        _fail(409, str(error))
+    with _idle_ssh_operation() as start_job:
+        instance = _instance_or_404(request)
+        job = start_job("connect", f"连接已有实例：{instance.name}", flows.connect_saved, instance)
     return {"job": job.snapshot()}
 
 
 def saved_instance(record_id):
-    for instance in load_instances():
+    try:
+        items = load_instances()
+    except Failure as error:
+        _fail(500, str(error))
+    for instance in items:
         if instance_id(instance) == record_id:
             return instance
     _fail(404, "实例记录已变更或删除，请刷新列表。")
@@ -272,7 +271,6 @@ def auth_status(request: InstanceId):
 
 @router.post("/jobs/auth")
 def change_auth(request: AuthRequest):
-    instance = saved_instance(request.instance_id)
     try:
         auth = request.auth.checked()
         if auth.mode == "auto":
@@ -281,11 +279,10 @@ def change_auth(request: AuthRequest):
             raise Failure("重新登录仅适用于 ChatGPT 账号。")
     except Failure as error:
         _fail(400, str(error))
-    try:
-        job = JOBS.start("auth", f"更新 Codex 认证：{instance.name}", flows.change_auth,
-                         instance, auth, request.reauthenticate)
-    except Failure as error:
-        _fail(409, str(error))
+    with _idle_ssh_operation() as start_job:
+        instance = saved_instance(request.instance_id)
+        job = start_job("auth", f"更新 Codex 认证：{instance.name}", flows.change_auth,
+                        instance, auth, request.reauthenticate)
     return {"job": job.snapshot()}
 
 
@@ -324,7 +321,7 @@ def delete(request: DeleteRequest):
 
 
 def _delete_instance(request):
-    instance = _instance_or_404(request, require_unique=request.mode != 1)
+    instance = _instance_or_404(request)
     reporter = Reporter()
     if request.revoke_key:
         if request.mode != 3 or request.instance_id != instance_id(instance):
@@ -358,7 +355,7 @@ def _delete_instance(request):
     alias_removed = False
     if request.mode == 3:
         alias_removed = remove_alias_for(instance, reporter)
-    remove_instance(instance.host, instance.port, instance.name)
+    remove_instance(instance.host, instance.port, instance.name, record_id=instance_id(instance))
     if request.mode == 1:
         message = "已删除管理器记录；隧道和 SSH 配置保持不变。" + orphan_hint
     elif stopped:
@@ -377,23 +374,33 @@ def _delete_instance(request):
     return {"messages": reporter.messages}
 
 
-@router.post("/orphans/stop")
-def stop_orphaned_tunnels():
-    """停止没有实例记录可管理的隧道（例如用模式 1 删除实例后留下的进程）。"""
-    with _idle_tunnel_operation():
+def _cleanup_orphans(*, records_only):
+    with _idle_ssh_operation():
         try:
             items = load_instances()
         except Failure as error:
             _fail(500, str(error))
         reporter = Reporter()
-        stop_orphans(items, reporter)
+        stop_orphans(items, reporter, records_only=records_only)
     return {"messages": reporter.messages}
+
+
+@router.post("/orphans/clean")
+def clean_orphaned_records():
+    """仅移除过期的本机隧道记录。"""
+    return _cleanup_orphans(records_only=True)
+
+
+@router.post("/orphans/stop")
+def stop_orphaned_tunnels():
+    """停止没有实例记录可管理的隧道，并清理过期记录。"""
+    return _cleanup_orphans(records_only=False)
 
 
 @router.post("/tunnel/stop")
 def stop(request: Target):
     """菜单 5。"""
-    with _idle_tunnel_operation():
+    with _idle_ssh_operation():
         instance = _instance_or_404(request)
         reporter = Reporter()
         stopped = stop_tunnel(instance, reporter)

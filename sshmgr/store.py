@@ -16,6 +16,10 @@ _HOST = re.compile(r"[A-Za-z0-9.-]+")
 _instances_lock = Lock()
 
 
+class AmbiguousInstance(Failure):
+    """旧记录或同一地址的多个账户需要更精确的选择。"""
+
+
 @dataclass
 class Instance:
     name: str
@@ -134,7 +138,12 @@ def parse_ssh_command(text):
 
 
 def new_instance(user, host, port, name=""):
-    name = (name or "").strip() or f"AutoDL-{host}"
+    name = (name or "").strip()
+    if not name:
+        name = f"AutoDL-{user}@{host.lower()}:{port}"
+        if len(name) > 100:  # 卡片操作的名称字段最多 100 个字符。
+            digest = hashlib.sha256(name.encode()).hexdigest()[:12]
+            name = f"{name[:87]}-{digest}"
     stamp = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
     return Instance(name=name, user=user, host=host, port=port, updated_at=stamp).validate()
 
@@ -173,9 +182,12 @@ def _write_instances(items):
 
 
 def previous_record(items, instance):
-    named = [item for item in items if item.name.casefold() == instance.name.casefold()]
-    return next((item for item in named if item.same_address(instance.host, instance.port)), None) or (
-        named[0] if named else next((item for item in items if item.same_address(instance.host, instance.port)), None))
+    same_account = [item for item in items if item.user == instance.user and item.same_address(instance.host, instance.port)]
+    named = [item for item in same_account if item.name.casefold() == instance.name.casefold()]
+    matches = named or same_account
+    if len(matches) > 1:
+        raise AmbiguousInstance("该 SSH 账户和地址已有多条记录，请填写要更新的实例名称。")
+    return next(iter(matches), None)
 
 
 def shares_authorization(instance, public):
@@ -185,11 +197,20 @@ def shares_authorization(instance, public):
                for other in load_instances())
 
 
-def save_instance(instance, reporter):
-    """按名称或 主机+端口 覆盖已有记录，否则追加（与 Save-Instance 相同）。"""
+def save_instance(instance, reporter, *, replace_id=None):
+    """同一账户和地址可更新名称。跨地址迁移须指定已确认的原记录。"""
     with _instances_lock:
         items = load_instances()
-        previous = previous_record(items, instance)
+        if replace_id is None:
+            previous = previous_record(items, instance)
+        else:
+            sources = [item for item in items if instance_id(item) == replace_id]
+            if len(sources) != 1:
+                raise Failure("原实例记录已变更或删除，请刷新后重试。")
+            previous = sources[0]
+            moving = previous.user != instance.user or not previous.same_address(instance.host, instance.port)
+            if moving and previous_record(items, instance) is not None:
+                raise Failure("迁移的目标已有实例记录，请刷新后重试。")
         if previous is not None:
             instance.display_order = previous.display_order
             items[items.index(previous)] = instance
@@ -211,23 +232,25 @@ def update_saved_remote_port(instance):
                 return
 
 
-def _locate(items, host, port, name=None):
-    """优先按 名称+主机+端口 精确定位；文件里可能有两条同地址记录（与 PowerShell 版保存规则相同）。"""
-    matches = [index for index, item in enumerate(items) if item.same_address(host, port)]
-    exact = [index for index in matches if name is not None and items[index].name.casefold() == str(name).casefold()]
-    return (exact or matches or [None])[0]
+def _locate(items, host, port, name=None, record_id=None):
+    matches = [index for index, item in enumerate(items) if item.same_address(host, port)
+               and (not name or item.name.casefold() == name.casefold())
+               and (record_id is None or instance_id(item) == record_id)]
+    if len(matches) > 1:
+        raise AmbiguousInstance("该地址对应多个实例，请刷新列表并选择实例。")
+    return next(iter(matches), None)
 
 
-def find_instance(host, port, name=None):
+def find_instance(host, port, name=None, *, record_id=None):
     items = load_instances()
-    index = _locate(items, host, port, name)
+    index = _locate(items, host, port, name, record_id)
     return None if index is None else items[index]
 
 
-def remove_instance(host, port, name=None):
+def remove_instance(host, port, name=None, *, record_id=None):
     with _instances_lock:
         items = load_instances()
-        index = _locate(items, host, port, name)
+        index = _locate(items, host, port, name, record_id)
         if index is None:
             return None
         removed = items.pop(index)

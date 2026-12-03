@@ -208,7 +208,22 @@ Toolkit 更新远端认证时只写入当前用户的 Codex 配置目录。如�
 
 如果远端代理接受 TCP 连接后一直没有返回 HTTP CONNECT 响应，工作台会短暂复查。旧代理恢复时会继续复用。如果旧端口仍在监听且超时，工作台会检查另一个远端回环端口是否空闲，从该端口建立到本机 Clash 的新转发。新代理通过健康检查后，工作台会保存这个远端端口，下次连接时优先使用。可在卡片的“连接信息”里查看“本机 Clash”和“远端代理”的地址。
 
-端口切换后，已打开的远端 Shell 和 Codex 进程可能还在使用旧代理地址。打开一个新的交互终端，再从中启动 Codex 或需要代理的程序，即可读取更新后的环境配置。旧的本机转发可能出现在“未关联隧道”中，确认这些转发都已用完再清理。要查看某个远端端口的监听者，可在实例终端运行 `ss -ltnp 'sport = :7897'`，将 `7897` 替换为要检查的端口。
+连续换网时，工作台优先尝试原端口和本实例已登记的转发。固定备用端口都被占用时，每次连接还会尝试最多 6 个随机高端口。工作台只在确认候选端口已关闭并核实本机旧 SSH 进程身份后回收它。仍在监听的旧转发可能出现在“未关联隧道”中，用完后可以清理。所有候选均被占用时可再次点击“连接”。
+
+在实例终端将 `port` 设为卡片显示的远端代理端口。有 iproute2 时，`ss` 可以显示监听地址，具备权限时还会显示进程。精简镜像可以使用 Bash 测试回环连接，或从 Linux 内核的 TCP 表读取监听记录。
+
+```bash
+port=7897
+ss -ltnp "sport = :$port"
+# 无 ss 时，成功表示该端口接受了 TCP 连接
+timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/"$1"' bash "$port" && echo OPEN
+# 无 ss 时查监听记录，0A 是 LISTEN，末列为 socket inode
+tables=(/proc/net/tcp)
+if [ -r /proc/net/tcp6 ]; then tables+=(/proc/net/tcp6); fi
+awk -v p="$(printf '%04X' "$port")" '$4 == "0A" && toupper($2) ~ (":" p "$") {print FILENAME, $2, $10}' "${tables[@]}"
+```
+
+TCP 可连接只说明有监听者。要确认归属，可用 `ss -p`，或在有权限时将该 inode 与已知进程的 `/proc/<PID>/fd` 套接字链接核对。代理能否工作还需看工作台的 HTTP 检查结果。
 
 如果自动恢复未成功，需要临时在终端使用代理，也可以手动转发。以下示例假设实例卡片显示 `autodl-current` 指向该实例，本地 Clash 端口为 `7897`，远端 `17897` 空闲。在 Windows PowerShell 运行这条命令，并保持窗口开启。
 
@@ -222,6 +237,13 @@ ssh -NT -o ExitOnForwardFailure=yes -R 127.0.0.1:17897:127.0.0.1:7897 autodl-cur
 export http_proxy=http://127.0.0.1:17897
 export https_proxy="$http_proxy" HTTP_PROXY="$http_proxy" HTTPS_PROXY="$http_proxy"
 ```
+
+**Codex 桌面远程工作区无法连接**
+
+1. 在 Windows PowerShell 运行 `ssh -G autodl-current | Select-String '^(hostname|port|user) '`，核对实例卡片，然后用 `ssh -o BatchMode=yes -o ConnectTimeout=10 autodl-current true` 验证认证。若 `hostname` 仍是 `autodl-current`，回工作台连接目标实例以更新别名。SSH 报端口拒绝或超时时，先检查实例开机状态及当前 SSH 地址和端口。
+2. “连接”日志分别显示 ChatGPT 网页健康检查和经当前代理匿名访问 Codex 默认账户路由 `/backend-api/wham/accounts/check` 的结果。HTTP 401 表示有应答且要求认证，403 或 429 需分别考虑访问策略或限流。实际账号权限、定制服务商与模型请求需在对应的 Codex 会话中验证。
+3. 在目标实例的新终端运行 `codex app-server daemon version`。支持此命令的版本会通过当前 `CODEX_HOME` 的控制套接字与 App Server 握手。若服务尚未启动，先从桌面打开该远程连接。若仍失败，可在确认账号、`CODEX_HOME` 和代理端口后，从该终端运行 `codex app-server daemon start`，再运行 `version`。若启动错误指向日志目录，核对桌面实际启动用户、日志路径、写权限和磁盘空间。CLI 使用临时 `-c log_dir=…` 的结果仅适用于那次调用。
+4. 端口变化后重新连接实例。`codex app-server proxy` 将桌面通信转发到控制套接字，持久 App Server 使用启动时的环境。若实际服务进程仍使用旧端口，工作台会核对启动方式，再询问是否恢复。确认前先保存该远端会话的工作。受管 daemon 通过官方命令重启。由桌面直接启动的服务只向核实的进程请求退出，再由桌面重连拉起。根据页面提示复查新进程的代理端口。无法确认归属的服务请从原启动入口处理。[Codex 远程连接](https://learn.chatgpt.com/docs/remote-connections) · [Codex daemon 生命周期](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/app-server-daemon/README.md)
 
 **控制台出现 View Transition 取消提示**
 
@@ -243,7 +265,7 @@ Transition was aborted because of invalid state. ViewTransition opt-in disabled
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-Windows 基线（已安装 Git Bash）共 205 项测试，200 项通过，5 项远程代理配置测试需要 Linux/macOS 的 POSIX Bash 环境。公钥回归测试通过本机回环 SSH 执行随项目分发的脚本，用一次性账户和密钥验证密码部署、OpenSSH 公钥登录及删除后的认证拒绝。
+Windows 完整测试使用项目虚拟环境、Git Bash 和 Chromium 或 Edge。另有 5 项与 POSIX 启动文件及符号链接相关的测试在 Linux/macOS 上运行。公钥回归测试通过本机回环 SSH 执行随项目分发的脚本，用一次性账户和密钥验证密码部署、OpenSSH 公钥登录及删除后的认证拒绝。
 
 测试覆盖：
 

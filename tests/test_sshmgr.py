@@ -79,8 +79,7 @@ class ParseTests(unittest.TestCase):
             store.new_instance("root", "-host", 22)
 
     def test_safe_name_matches_powershell(self):
-        instance = store.new_instance("root", "region-42.seetacloud.com", 38960)
-        self.assertEqual(instance.name, "AutoDL-region-42.seetacloud.com")
+        instance = store.Instance("AutoDL-region-42.seetacloud.com", "root", "region-42.seetacloud.com", 38960)
         self.assertEqual(store.safe_name(instance), "AutoDL-region-42_seetacloud_com-38960")
         self.assertEqual(store.safe_name(store.Instance("测试", "root", "h", 22)), "__-22")
 
@@ -90,6 +89,30 @@ class ParseTests(unittest.TestCase):
 
 
 class StoreTests(TempPaths):
+    def test_new_records_with_the_same_label_keep_their_own_account_host_and_port(self):
+        reporter = Reporter()
+        original = store.new_instance("Lab", "gpu.example", 2201, "训练")
+        original.key_name, original.display_order = "original-key", 4
+        others = [replace(original, host="other.example"), replace(original, port=2202),
+                  replace(original, user="lab")]
+        store.save_instance(original, reporter)
+        for item in others:
+            store.save_instance(item, reporter)
+        self.assertEqual(store.load_instances(), [original, *others])
+        updated = replace(original, host="GPU.EXAMPLE", name="重命名", key_name="new-key", display_order=None)
+        store.save_instance(updated, reporter)
+        self.assertEqual(store.load_instances(), [replace(updated, display_order=4), *others])
+
+    def test_default_names_distinguish_accounts_and_ports_and_fit_the_card_api(self):
+        host = ".".join(["a" * 60] * 4)
+        items = [store.new_instance(user, host, port) for user, port in
+                 (("Root", 2201), ("Root", 2202), ("root", 2201))]
+        self.assertEqual(len({item.name for item in items}), 3)
+        for item in items:
+            self.assertLessEqual(len(item.name), 100)
+            store.save_instance(item, Reporter())
+        self.assertEqual(store.load_instances(), items)
+
     def test_save_replaces_by_address_and_writes_compatible_json(self):
         reporter = Reporter()
         store.save_instance(store.new_instance("root", "a.example.com", 1000, "旧名称"), reporter)
@@ -98,17 +121,19 @@ class StoreTests(TempPaths):
         raw = config.INSTANCES_FILE.read_text(encoding="utf-8")
         self.assertTrue(raw.isascii())
         records = json.loads(raw)
-        self.assertEqual([item["Name"] for item in records], ["新名称", "AutoDL-b.example.com"])
+        self.assertEqual([item["Name"] for item in records], ["新名称", "AutoDL-root@b.example.com:2000"])
         self.assertEqual(set(records[0]), {"Name", "User", "Host", "Port", "ProxyPort", "WorkDir", "UpdatedAt"})
         self.assertEqual(store.remove_instance("b.example.com", 2000).port, 2000)
         self.assertEqual(len(store.load_instances()), 1)
 
     def test_duplicate_address_is_located_by_name(self):
-        reporter = Reporter()
-        store.save_instance(store.new_instance("root", "a.example.com", 1000, "X"), reporter)
-        store.save_instance(store.new_instance("root", "b.example.com", 2000, "Y"), reporter)
-        store.save_instance(store.new_instance("root", "b.example.com", 2000, "X"), reporter)  # 按名称替换第一条
-        self.assertEqual([item.name for item in store.load_instances()], ["X", "Y"])
+        first = store.new_instance("root", "b.example.com", 2000, "X")
+        second = replace(first, name="Y")
+        store._write_instances([first, second])  # 旧版文件可含同一账户地址的多条记录。
+        with self.assertRaises(Failure):
+            store.save_instance(replace(first, name="Z"), Reporter())
+        self.assertEqual(store.load_instances(), [first, second])
+        self.assertIsNone(store.remove_instance("b.example.com", 2000, "Gone"))
         self.assertEqual(store.find_instance("b.example.com", 2000, "Y").name, "Y")
         self.assertEqual(store.remove_instance("b.example.com", 2000, "Y").name, "Y")
         self.assertEqual([item.name for item in store.load_instances()], ["X"])
@@ -122,6 +147,16 @@ class StoreTests(TempPaths):
 
 
 class SshConfigTests(TempPaths):
+    def test_alias_removal_matches_user_exactly_and_host_case_insensitively(self):
+        item = store.new_instance("Lab", "GPU.example", 2222)
+        sshconfig.update_alias(item, Reporter())
+        original = config.SSH_CONFIG.read_bytes()
+        other = replace(item, user="lab", host="gpu.example")
+        self.assertFalse(sshconfig.points_to(other))
+        self.assertFalse(sshconfig.remove_alias_for(other, Reporter()))
+        self.assertEqual(config.SSH_CONFIG.read_bytes(), original)
+        self.assertTrue(sshconfig.remove_alias_for(replace(item, host="gpu.example"), Reporter()))
+
     def test_interrupted_write_preserves_original_config_and_cleans_temp(self):
         config.SSH_CONFIG.parent.mkdir(parents=True)
         original = b"Host personal\r\n    # \xff\r\n"
@@ -222,8 +257,10 @@ class RemoteScriptTests(unittest.TestCase):
 
         healthy = tunnel.ProxyProbe(tunnel.ProxyState.HEALTHY, "200")
         with patch.object(codex, "test_remote_proxy", return_value=healthy), \
+                patch.object(codex, "check_desktop") as desktop, \
                 patch.object(codex, "stream", side_effect=fake_stream):
             codex.initialize_remote(instance, reporter)
+        desktop.assert_called_once_with(instance, reporter)
         self.assertEqual(reporter.samples, [(123, 456)])
         self.assertEqual(reporter.lines, ["[INFO] 安装器阶段信息"])
 
@@ -333,7 +370,7 @@ class RemoteProxyConfigTests(unittest.TestCase):
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
         if port_open:
-            probe.listen(8)
+            probe.listen(socket.SOMAXCONN)
         else:
             probe.close()
 
@@ -529,6 +566,52 @@ class TunnelLifecycleTests(TempPaths):
         self.enterContext(patch.object(tunnel, "test_remote_proxy", side_effect=probes * count))
         self.enterContext(patch.object(tunnel, "remote_port_open", return_value=tunnel.PortProbe(tunnel.PortState.CLOSED)))
         return processes
+
+    def test_generated_ssh_commands_have_only_the_bound_identity_and_requested_forward(self):
+        ssh = shutil.which("ssh")
+        if not ssh:
+            self.skipTest("需要 OpenSSH 的离线配置解析模式")
+        item = self.instance
+        item.identity_path.parent.mkdir(parents=True)
+        item.identity_path.touch()
+        processes = self.mock_launches(1)
+        tunnel.start_reverse_tunnel(item, Reporter())
+        background = processes[45678].arguments
+        remote = proc.ssh_command(item, "true", accept_new=False)
+        # Model a Host * block without reading or modifying the user's config.
+        config.SSH_CONFIG.write_text("Host *\n  IdentityFile unrelated-key\n"
+                                     "  LocalForward 18181 localhost:80\n  RemoteForward 18282 localhost:81\n")
+
+        def resolved(args):
+            check = subprocess.run([ssh, "-G", *args], capture_output=True, text=True, check=True)
+            return check.stdout.splitlines()
+
+        for command, forward in ((remote, False), (background, True)):
+            with self.subTest(tunnel=forward):
+                options = command[1:]
+                self.assertEqual(options[options.index("-F") + 1], "none")
+                personal = options.copy()
+                personal[personal.index("-F") + 1] = str(config.SSH_CONFIG)
+                self.assertIn("identityfile unrelated-key", resolved(personal))
+                effective = resolved(options)
+                self.assertEqual([s for s in effective if s.startswith("identityfile ") and s != "identityfile none"],
+                                 ["identityfile " + str(item.identity_path)])
+                self.assertFalse(any(s.startswith("localforward ") for s in effective))
+                forwards = [s for s in effective if s.startswith("remoteforward ")]
+                self.assertEqual(len(forwards), int(forward))
+                if forward:
+                    self.assertIn(str(item.remote_port), forwards[0])
+                self.assertIn("user " + item.user, effective)
+                self.assertIn("port " + str(item.port), effective)
+        item.identity_path.unlink()
+        self.assertEqual([s for s in resolved(remote[1:]) if s.startswith("identityfile ")], ["identityfile none"])
+        self.assertTrue(tunnel.tunnel_status(item)["running"])
+        # A custom -F must never make an unrelated SSH process look managed.
+        index = background.index("-F")
+        background[index + 1] = str(config.SSH_CONFIG)
+        self.assertFalse(tunnel.tunnel_status(item)["running"])
+        del background[index:index + 2]  # Older Toolkit clients did not send -F.
+        self.assertTrue(tunnel.tunnel_status(item)["running"])
 
     def use_legacy_record(self, instance, processes):
         current = tunnel._paths(instance)["pid"]
@@ -1012,28 +1095,115 @@ class TunnelLifecycleTests(TempPaths):
         self.assertTrue(new.terminated)
         self.assertFalse(old.terminated)
 
-    def test_another_wifi_switch_skips_the_stale_alternate_port(self):
+    def test_repeated_wifi_switch_recycles_only_verified_closed_ports(self):
         processes = self._start_tunnel_before_wifi_switch()
-        used = {7897}
 
         def port_state(port):
             # Earlier remote listeners have closed, but their local SSH processes are still alive.
             return tunnel.PortState.OPEN if port == self.instance.remote_port else tunnel.PortState.CLOSED
 
-        def proxy_reply(port):
-            if port == self.instance.remote_port:
-                return self._connect_timeout_reply()
-            return 0, self._proxy_output("200"), ""
-
-        with self._stale_listener(port_state, proxy_reply):
-            for _ in range(3):
+        for switch in range(8):
+            old_port = self.instance.remote_port
+            previous = processes[tunnel.tunnel_status(self.instance)["pid"]]
+            with self._stale_listener(port_state, lambda p: (0, self._proxy_output("200"), ""), stale_port=old_port):
                 self.assertEqual(tunnel.start_reverse_tunnel(self.instance, Reporter()), "managed")
-                self.assertNotIn(self.instance.remote_port, used)
-                used.add(self.instance.remote_port)
-        self.assertEqual(len(processes), 4)
-        self.assertTrue(all(not process.terminated for process in processes.values()))
-        self.assertEqual(self.instance.proxy_port, 7897)
-        self.assertEqual(tunnel.tunnel_status(self.instance)["pid"], list(processes)[-1])
+            self.assertEqual(self.instance.remote_port, 17897 if switch % 2 == 0 else 7897)
+            self.assertFalse(previous.terminated)
+            self.assertEqual(sum(not proc.terminated for proc in processes.values()), 2)
+            self.assertEqual(tunnel.tunnel_status(self.instance)["pid"], list(processes)[-1])
+
+    def test_fixed_pool_busy_recovers_dynamic_port_after_interrupted_save(self):
+        processes = self._start_tunnel_before_wifi_switch()
+        saved = replace(self.instance)
+        ports = [50003, 50005]
+        occupied = {7897, *tunnel.ALTERNATE_REMOTE_PORTS, ports[0]}
+        healthy = (0, self._proxy_output("200"), "")
+        with patch.object(tunnel.secrets.SystemRandom, "sample", return_value=ports), \
+                self._stale_listener(lambda p: tunnel.PortState.OPEN if p in occupied else tunnel.PortState.CLOSED,
+                                     lambda p: healthy):
+            tunnel.start_reverse_tunnel(self.instance, Reporter())
+        self.assertEqual(self.instance.remote_port, ports[1])
+        with patch.object(tunnel.secrets.SystemRandom, "sample", return_value=[51000]), \
+                self._stale_listener(lambda p: tunnel.PortState.OPEN, lambda p: healthy):
+            tunnel.start_reverse_tunnel(saved, Reporter())
+        self.assertEqual(saved.remote_port, ports[1])
+        self.assertEqual(len(processes), 2)
+
+    def test_alternate_allocation_preserves_sibling_record_and_process_on_same_host(self):
+        processes = self._start_tunnel_before_wifi_switch()
+        first, second = list(tunnel.ALTERNATE_REMOTE_PORTS)[:2]
+        sibling = replace(self.instance, name="other", remote_proxy_port=first)
+        healthy = (0, self._proxy_output("200"), "")
+        with patch.object(tunnel, "test_remote_proxy", return_value=tunnel.ProxyProbe(tunnel.ProxyState.HEALTHY)):
+            tunnel._launch_and_verify_tunnel(sibling, Reporter())
+        store.save_instance(sibling, Reporter())
+        pid = tunnel.tunnel_status(sibling)["pid"]
+        record = tunnel._paths(sibling)["pid"]
+        before = record.read_bytes()
+        checked = []
+
+        def port_state(port):
+            checked.append(port)
+            return tunnel.PortState.OPEN if port == 7897 else tunnel.PortState.CLOSED
+
+        with self._stale_listener(port_state, lambda p: healthy):
+            tunnel.start_reverse_tunnel(self.instance, Reporter())
+        self.assertNotIn(first, checked)
+        self.assertEqual(self.instance.remote_port, second)
+        self.assertFalse(processes[pid].terminated)
+        self.assertEqual(record.read_bytes(), before)
+
+    def test_closed_alternate_with_reused_pid_never_signals_replacement_process(self):
+        processes = self._start_tunnel_before_wifi_switch()
+        original, = processes.values()
+        healthy = lambda p: (0, self._proxy_output("200"), "")
+        with self._stale_listener(lambda p: tunnel.PortState.OPEN if p == 7897 else tunnel.PortState.CLOSED, healthy):
+            tunnel.start_reverse_tunnel(self.instance, Reporter())
+        stale = self.instance.remote_port
+        # The old PID now belongs to a newer process with identical command-line arguments.
+        original.started_at += 30
+        with self._stale_listener(lambda p: tunnel.PortState.OPEN if p == stale else tunnel.PortState.CLOSED,
+                                  healthy, stale_port=stale):
+            tunnel.start_reverse_tunnel(self.instance, Reporter())
+        self.assertFalse(original.terminated)
+        self.assertNotEqual(tunnel.tunnel_status(self.instance)["pid"], original.pid)
+        self.assertEqual(self.instance.remote_port, 7897)
+
+    def test_bind_race_skips_occupied_port_but_old_log_cannot_trigger_fallback(self):
+        processes = self._start_tunnel_before_wifi_switch()
+        first, second = list(tunnel.ALTERNATE_REMOTE_PORTS)[:2]
+        real_launch = tunnel._launch.side_effect
+        occupied = {7897}
+
+        def launch(args, paths):
+            port = int(args[args.index("-R") + 1].split(":")[1])
+            process = real_launch(args, paths)
+            if port == first:
+                occupied.add(first)
+                process.returncode = 255
+                with paths["log"].open("a", encoding="utf8") as log:
+                    log.write(f"Error: remote port forwarding failed for listen port {first}\n")
+            return process
+
+        with patch.object(tunnel, "_launch", side_effect=launch), \
+                self._stale_listener(lambda p: tunnel.PortState.OPEN if p in occupied else tunnel.PortState.CLOSED,
+                                     lambda p: (0, self._proxy_output("200"), "")):
+            tunnel.start_reverse_tunnel(self.instance, Reporter())
+        self.assertEqual(self.instance.remote_port, second)
+        candidate = replace(self.instance, remote_proxy_port=first)
+        self.assertFalse(tunnel._paths(candidate)["pid"].exists())
+        self.assertFalse(list(processes.values())[0].terminated)
+
+        def unrelated_exit(args, paths):
+            process = real_launch(args, paths)
+            process.returncode = 255
+            paths["stderr"].write_text("connection reset", encoding="utf8")
+            return process
+
+        with patch.object(tunnel, "_launch", side_effect=unrelated_exit), \
+                self.assertRaisesRegex(Failure, "connection reset") as caught:
+            tunnel._launch_and_verify_tunnel(candidate, Reporter())
+        self.assertNotIsInstance(caught.exception, tunnel.ForwardBindFailure)
 
     def test_reconnect_with_unsaved_port_recovers_only_the_verified_alternate(self):
         processes = self._start_tunnel_before_wifi_switch()
@@ -1106,6 +1276,161 @@ class TunnelLifecycleTests(TempPaths):
         self.assertEqual(tunnel.tunnel_status(self.instance)["pid"], original.pid)
         self.assertEqual(len(processes), 2)
 
+    def _existing_alternate_after_wifi_switch(self):
+        processes = self._start_tunnel_before_wifi_switch()
+        saved = replace(self.instance)
+        with self._stale_listener(lambda port: tunnel.PortState.OPEN if port == 7897 else tunnel.PortState.CLOSED,
+                                  lambda port: (0, self._proxy_output("200"), "")):
+            tunnel.start_reverse_tunnel(self.instance, Reporter())
+        return processes, saved, replace(self.instance)
+
+    def test_existing_alternate_with_target_http_error_is_reused_without_new_tunnel(self):
+        processes, saved, candidate = self._existing_alternate_after_wifi_switch()
+        record = tunnel._paths(candidate)["pid"]
+        before = record.read_bytes()
+        for status in ("403", "429", "503"):
+            reporter = Reporter()
+            restored = replace(saved)
+            with self.subTest(status=status), \
+                    self._stale_listener(
+                        lambda port: tunnel.PortState.OPEN if port in (7897, candidate.remote_port) else tunnel.PortState.CLOSED,
+                        lambda port: (0, self._proxy_output(status), "")), \
+                    patch.object(tunnel, "_launch", side_effect=AssertionError("extra tunnel")), \
+                    patch.object(tunnel, "_stop_instance_record", side_effect=AssertionError("existing tunnel stopped")):
+                self.assertEqual(tunnel.start_reverse_tunnel(restored, reporter), "managed")
+                self.assertEqual(restored.remote_port, candidate.remote_port)
+                self.assertIn(status, " ".join(message["text"] for message in reporter.messages))
+        self.assertEqual(record.read_bytes(), before)
+        self.assertTrue(all(not process.terminated for process in processes.values()))
+
+    def test_existing_alternate_rechecks_incomplete_request_before_reusing(self):
+        processes, saved, candidate = self._existing_alternate_after_wifi_switch()
+        first_replies = [
+            (0, self._proxy_output("000", curl_code=28, http_connect="200", time_appconnect="0.000000"),
+             "curl: (28) request timed out after CONNECT"),
+            (0, self._proxy_output("429", ended=False), "incomplete probe"),
+        ]
+        for first in first_replies:
+            restored = replace(saved)
+            replies = iter([first, (0, self._proxy_output("200"), "")])
+            checked = []
+
+            def probe(port):
+                self.assertEqual(port, candidate.remote_port)
+                checked.append(port)
+                return next(replies)
+
+            with self.subTest(first=first), self._stale_listener(lambda port: tunnel.PortState.OPEN, probe), \
+                    patch.object(tunnel, "_launch", side_effect=AssertionError("extra tunnel")), \
+                    patch.object(tunnel, "_stop_instance_record", side_effect=AssertionError("existing tunnel stopped")):
+                self.assertEqual(tunnel.start_reverse_tunnel(restored, Reporter()), "managed")
+            self.assertEqual(checked, [candidate.remote_port, candidate.remote_port])
+            self.assertEqual(restored.remote_port, candidate.remote_port)
+        self.assertTrue(all(not process.terminated for process in processes.values()))
+
+    def test_unconfirmed_alternate_request_preserves_process_and_aborts_allocation(self):
+        processes, saved, candidate = self._existing_alternate_after_wifi_switch()
+        before = {path: path.read_bytes() for path in config.TUNNEL_DIR.glob("*.pid")}
+        replies = [
+            (0, self._proxy_output("000", curl_code=35, http_connect="200", time_appconnect="0.000000"), "TLS error"),
+            (0, self._proxy_output("000", curl_code=28, http_connect="200"), "timeout after CONNECT"),
+            (0, self._proxy_output("000", curl_code=56, http_connect="000"), "Proxy CONNECT aborted"),
+            (0, self._proxy_output("429", curl_code=18), "partial HTTP response"),
+            (0, self._proxy_output("429", ended=False), "interrupted"),
+            (255, "", "SSH connection lost"),
+        ]
+        for reply in replies:
+            restored = replace(saved)
+            with self.subTest(reply=reply), \
+                    self._stale_listener(
+                        lambda port: tunnel.PortState.OPEN if port in (7897, candidate.remote_port) else tunnel.PortState.CLOSED,
+                        lambda port: reply), \
+                    patch.object(tunnel, "_launch", side_effect=AssertionError("extra tunnel")), \
+                    patch.object(tunnel, "_stop_instance_record", side_effect=AssertionError("existing tunnel stopped")):
+                with self.assertRaises(Failure):
+                    tunnel.start_reverse_tunnel(restored, Reporter())
+                self.assertEqual(restored.remote_port, saved.remote_port)
+        self.assertEqual({path: path.read_bytes() for path in config.TUNNEL_DIR.glob("*.pid")}, before)
+        self.assertTrue(all(not process.terminated for process in processes.values()))
+
+    def test_alternate_connect_rejection_keeps_process_without_allocating_another_port(self):
+        processes, saved, candidate = self._existing_alternate_after_wifi_switch()
+        reply = (0, self._proxy_output("000", curl_code=56, http_connect="407", time_appconnect="0.000000"),
+                 "CONNECT tunnel failed, response 407")
+        before = {path: path.read_bytes() for path in config.TUNNEL_DIR.glob("*.pid")}
+        with self._stale_listener(
+                lambda port: tunnel.PortState.OPEN if port in (7897, candidate.remote_port) else tunnel.PortState.CLOSED,
+                lambda port: reply), \
+                patch.object(tunnel, "_launch", side_effect=AssertionError("extra tunnel")), \
+                patch.object(tunnel, "_stop_instance_record", side_effect=AssertionError("existing tunnel stopped")):
+            with self.assertRaisesRegex(Failure, "407"):
+                tunnel.start_reverse_tunnel(saved, Reporter())
+        self.assertEqual({path: path.read_bytes() for path in config.TUNNEL_DIR.glob("*.pid")}, before)
+        self.assertTrue(all(not process.terminated for process in processes.values()))
+
+    def test_alternate_pre_connect_timeouts_require_port_recheck_before_new_allocation(self):
+        processes, saved, candidate = self._existing_alternate_after_wifi_switch()
+        checked = []
+        probes = []
+
+        def port_state(port):
+            checked.append(port)
+            return tunnel.PortState.OPEN if port in (7897, candidate.remote_port) else tunnel.PortState.CLOSED
+
+        def probe(port):
+            probes.append(port)
+            return self._connect_timeout_reply() if port == candidate.remote_port else (0, self._proxy_output("200"), "")
+
+        before = tunnel._paths(candidate)["pid"].read_bytes()
+        with self._stale_listener(port_state, probe):
+            self.assertEqual(tunnel.start_reverse_tunnel(saved, Reporter()), "managed")
+        self.assertNotIn(saved.remote_port, (7897, candidate.remote_port))
+        self.assertEqual(probes[:2], [candidate.remote_port] * 2)
+        self.assertEqual(checked.count(candidate.remote_port), 2)
+        self.assertEqual(tunnel._paths(candidate)["pid"].read_bytes(), before)
+        self.assertEqual(len(processes), 3)
+        self.assertTrue(all(not process.terminated for process in processes.values()))
+
+    def test_alternate_timeouts_with_unknown_port_preserve_existing_tunnels(self):
+        processes, saved, candidate = self._existing_alternate_after_wifi_switch()
+        checks = []
+
+        def port_state(port):
+            checks.append(port)
+            if port == candidate.remote_port and checks.count(port) > 1:
+                return tunnel.PortState.UNKNOWN
+            return tunnel.PortState.OPEN if port in (7897, candidate.remote_port) else tunnel.PortState.CLOSED
+
+        with self._stale_listener(port_state, lambda port: self._connect_timeout_reply()), \
+                patch.object(tunnel, "_launch", side_effect=AssertionError("extra tunnel")), \
+                patch.object(tunnel, "_stop_instance_record", side_effect=AssertionError("existing tunnel stopped")):
+            with self.assertRaisesRegex(Failure, "未确认 CLOSED"):
+                tunnel.start_reverse_tunnel(saved, Reporter())
+        self.assertEqual(checks.count(candidate.remote_port), 2)
+        self.assertEqual(saved.remote_port, 7897)
+        self.assertTrue(all(not process.terminated for process in processes.values()))
+
+    def test_alternate_http_response_cannot_bypass_changed_process_identity(self):
+        processes, saved, candidate = self._existing_alternate_after_wifi_switch()
+        process = processes[tunnel.tunnel_status(candidate)["pid"]]
+        before = tunnel._paths(candidate)["pid"].read_bytes()
+
+        def replaced_during_probe(port):
+            self.assertEqual(port, candidate.remote_port)
+            process.started_at += 30
+            return 0, self._proxy_output("429"), ""
+
+        with self._stale_listener(
+                lambda port: tunnel.PortState.OPEN if port in (7897, candidate.remote_port) else tunnel.PortState.CLOSED,
+                replaced_during_probe), \
+                patch.object(tunnel, "_launch", side_effect=AssertionError("extra tunnel")), \
+                patch.object(tunnel, "_stop_instance_record", side_effect=AssertionError("existing tunnel stopped")):
+            with self.assertRaisesRegex(Failure, "进程身份"):
+                tunnel.start_reverse_tunnel(saved, Reporter())
+        self.assertEqual(saved.remote_port, 7897)
+        self.assertEqual(tunnel._paths(candidate)["pid"].read_bytes(), before)
+        self.assertTrue(all(not process.terminated for process in processes.values()))
+
     def test_unavailable_alternate_ports_preserve_tunnel_and_record(self):
         processes = self._start_tunnel_before_wifi_switch()
         old, = processes.values()
@@ -1122,6 +1447,8 @@ class TunnelLifecycleTests(TempPaths):
                 with self.assertRaises(Failure):
                     tunnel.start_reverse_tunnel(self.instance, Reporter())
                 self.assertTrue(any(port != 7897 for port in checked))
+                if state is tunnel.PortState.OPEN:
+                    self.assertEqual(len([port for port in checked if port >= 49152]), tunnel.DYNAMIC_PORT_ATTEMPTS)
                 self.assertEqual(pid_file.read_bytes(), before)
                 self.assertFalse(old.terminated)
                 self.assertEqual(len(processes), 1)
@@ -1578,6 +1905,35 @@ class TunnelLifecycleTests(TempPaths):
         self.assertTrue(fake.terminated)
         self.assertFalse(paths["pid"].exists())
 
+    def test_records_only_cleanup_preserves_live_and_unverifiable_orphans(self):
+        import psutil
+
+        live = self._save_valid_pid()["pid"]
+        stale = config.TUNNEL_DIR / "expired-2222.pid"
+        unknown = config.TUNNEL_DIR / "unknown-2222.pid"
+        stale.touch()
+        unknown.touch()
+        process = self.FakeProcess()
+
+        def inspect(path):
+            if path == unknown:
+                raise psutil.AccessDenied()
+            return process if path == live else None
+
+        reporter = Reporter()
+        with patch.object(tunnel, "_orphan_process", side_effect=inspect), \
+             patch.object(tunnel, "_terminate_verified_process") as terminate:
+            records = {item["name"]: item for item in tunnel.list_orphans([])}
+            self.assertTrue(records[unknown.name]["status_unknown"])
+            self.assertTrue(records[live.name]["running"])
+            self.assertFalse(records[stale.name]["running"])
+            self.assertEqual(tunnel.stop_orphans([], reporter, records_only=True), 0)
+        terminate.assert_not_called()
+        self.assertTrue(live.exists())
+        self.assertTrue(unknown.exists())
+        self.assertFalse(stale.exists())
+        self.assertEqual(sorted(message["level"] for message in reporter.messages), ["ok", "warn", "warn"])
+
 
 class JobTests(TempPaths):
     def test_shutdown_drains_worker_and_refuses_new_work(self):
@@ -1656,6 +2012,52 @@ class JobTests(TempPaths):
 
 
 class FlowTests(TempPaths):
+    def test_connect_with_a_deleted_record_cannot_save_it_or_switch_the_alias(self):
+        item = store.new_instance("root", "gpu.example", 2201, "训练")
+        reporter = Reporter()
+        store.save_instance(item, reporter)
+        with patch.object(flows, "require_tools"), patch.object(flows, "authenticate"), \
+                patch.object(flows, "test_local_clash"), patch.object(flows, "start_reverse_tunnel"), \
+                patch.object(flows, "initialize_remote"), \
+                patch.object(flows, "configure", side_effect=lambda *args: store.remove_instance(item.host, item.port)):
+            with self.assertRaisesRegex(Failure, "原实例记录已变更或删除"):
+                flows.connect_saved(reporter, item)
+        self.assertEqual(store.load_instances(), [])
+        self.assertIsNone(sshconfig.alias_target())
+
+    def test_new_and_declined_migration_keep_both_records_and_use_the_selected_key(self):
+        original = replace(store.new_instance("root", "gpu.example", 2201, "训练"),
+                           key_name="old", work_dir="/old", remote_proxy_port=17897, display_order=2)
+        reporter = Reporter()
+        with patch.object(flows, "require_tools"), patch.object(flows, "authenticate") as authenticate, \
+                patch.object(flows, "default_key", return_value=config.KEY_PATH.parent / "selected"), \
+                patch.object(flows, "test_local_clash"), patch.object(flows, "start_reverse_tunnel"), \
+                patch.object(flows, "initialize_remote"), patch.object(flows, "configure"), \
+                patch.object(reporter, "confirm", return_value=False) as confirm:
+            for mode in ("new", "clone"):
+                with self.subTest(mode=mode):
+                    store._write_instances([original])
+                    flows.initialize(reporter, mode, "root", "gpu.example", 2202, "训练")
+                    before, added = store.load_instances()
+                    self.assertEqual(before, original)
+                    self.assertEqual((added.name, added.port, added.key_name, added.work_dir, added.remote_port),
+                                     ("训练", 2202, "selected", "", config.PROXY_PORT))
+                    self.assertIsNone(authenticate.call_args.args[1])
+                    self.assertEqual(confirm.call_count, int(mode == "clone"))
+
+    def test_failed_confirmed_migration_keeps_the_original_record_and_alias(self):
+        original = store.new_instance("root", "gpu.example", 2201, "训练")
+        reporter = Reporter()
+        store.save_instance(original, reporter)
+        sshconfig.update_alias(original, reporter)
+        with patch.object(flows, "require_tools"), patch.object(flows, "authenticate"), \
+                patch.object(reporter, "confirm", return_value=True), patch.object(flows, "test_local_clash"), \
+                patch.object(flows, "start_reverse_tunnel", return_value="managed"), \
+                patch.object(flows, "initialize_remote", side_effect=Failure("初始化失败")), self.assertRaises(Failure):
+            flows.initialize(reporter, "clone", "root", "gpu.example", 2202, "训练")
+        self.assertEqual(store.load_instances(), [original])
+        self.assertTrue(sshconfig.points_to(original))
+
     def test_new_instances_bind_default_key_and_old_instances_keep_original_key(self):
         reporter = Reporter()
         legacy = store.new_instance("root", "legacy.example", 22, "旧实例")
@@ -1663,10 +2065,16 @@ class FlowTests(TempPaths):
         store.save_instance(legacy, reporter)
         with patch.object(flows, "require_tools"), patch.object(flows, "ensure_key_pair", return_value="ssh-ed25519 AAAA"), \
              patch.object(flows, "test_key_auth", return_value=True), \
-             patch.object(flows, "complete_setup", side_effect=lambda i, j, a: store.save_instance(i, j)), \
+             patch.object(flows, "complete_setup", side_effect=lambda i, j, a, **kw: store.save_instance(i, j, **kw)), \
+             patch.object(reporter, "confirm", return_value=True) as confirm, \
              patch.object(flows, "default_key", return_value=config.KEY_PATH.parent / "selected"):
             flows.initialize(reporter, "new", "root", "new.example", 22, "新实例")
+            flows.initialize(reporter, "new", "root", "legacy.example", 22, "")
+            self.assertEqual(store.find_instance("legacy.example", 22).name, legacy.name)
+            confirm.assert_not_called()
             flows.initialize(reporter, "clone", "root", "moved.example", 23, "旧实例")
+        confirm.assert_called_once()
+        self.assertIsNone(store.find_instance("legacy.example", 22))
         saved = store.find_instance("new.example", 22)
         self.assertEqual((saved.identity_path.name, saved.work_dir), ("selected", ""))
         args = proc.ssh_args(saved)

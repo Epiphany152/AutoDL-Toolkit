@@ -1,2 +1,4 @@
-remote_init.sh text eol=lf
-sshmgr/remote_keys.sh text eol=lf
+* text=auto eol=lf
+*.sh text eol=lf
+*.bat text eol=crlf
+*.aiff binary

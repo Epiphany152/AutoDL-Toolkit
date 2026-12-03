@@ -53,6 +53,7 @@ class TerminalTests(unittest.TestCase):
                 launch = json.loads(line[len(prefix):-1].replace("''", "'"))
                 ssh = launch["args"]
                 self.assertEqual((launch["exe"], ssh[-1]), (str(self.ssh), "alice@gpu.example"))
+                self.assertEqual(ssh[ssh.index("-F") + 1], "none")
                 self.assertEqual(ssh[ssh.index("-i")+1], str(self.key))
                 self.assertEqual(ssh[ssh.index("-p")+1], "2022")
                 for arg in ("StrictHostKeyChecking=accept-new", "IdentitiesOnly=yes", "BatchMode=no",
@@ -60,6 +61,7 @@ class TerminalTests(unittest.TestCase):
                     self.assertIn(arg, ssh)
                 probe = self.probe.call_args.args[0]
                 self.assertEqual((probe[0], probe[-2]), (str(self.ssh), self.item.target))
+                self.assertEqual(probe[probe.index("-F") + 1], "none")
                 self.assertIn("BatchMode=yes", probe)
                 self.assertIn("StrictHostKeyChecking=accept-new", probe)
                 self.assertIn("ClearAllForwardings=yes", probe)
