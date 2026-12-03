@@ -16,6 +16,7 @@ import tomlkit
 from sshmgr import codex, codex_auth as auth, remote_auth
 from sshmgr.config import Failure
 from sshmgr.store import Instance
+from sshmgr.tunnel import ProxyProbe, ProxyState
 
 
 class ProviderTests(unittest.TestCase):
@@ -32,6 +33,23 @@ class ProviderTests(unittest.TestCase):
         with patch.object(auth, "remote", side_effect=[self.state, {}]) as rpc:
             auth.configure(self.instance, self.job, choice)
         return rpc.call_args.kwargs
+
+    def test_remote_initialization_and_login_use_the_recovered_port(self):
+        self.assertNotIn("AUTODL_REQUIRE_PROXY", codex.remote_init_command(self.instance))
+        self.instance.remote_proxy_port = 27101
+        self.assertIn("AUTODL_REQUIRE_PROXY=1 AUTODL_PROXY_PORT=27101 bash", codex.remote_init_command(self.instance))
+        self.job.cancel_requested = False
+        with patch.object(codex, "test_remote_proxy", return_value=ProxyProbe(ProxyState.HEALTHY)), \
+                patch.object(codex, "paramiko_module"), patch.object(codex, "connect") as connect:
+            channel = connect.return_value.get_transport.return_value.open_session.return_value
+            channel.recv_ready.return_value = False
+            channel.exit_status_ready.return_value = True
+            channel.recv_exit_status.return_value = 0
+            self.assertTrue(codex.device_code_login(self.instance, self.job))
+        command = channel.exec_command.call_args.args[0]
+        self.assertIn("/dev/tcp/127.0.0.1/27101", command)
+        self.assertIn("HTTPS_PROXY='http://127.0.0.1:27101'", command)
+        self.assertNotIn("7897", command)
 
     def test_multiple_models_rotation_and_restore_chatgpt(self):
         first = self.apply(self.api)

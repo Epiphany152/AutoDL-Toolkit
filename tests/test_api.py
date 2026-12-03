@@ -4,6 +4,7 @@
 以及 hub 的页面与静态资源。直接调用 ASGI 应用，不引入 httpx / TestClient 依赖。
 """
 import asyncio
+from dataclasses import replace
 import json
 import sys
 import tempfile
@@ -433,7 +434,58 @@ class ApiTests(TempPaths):
             status, _, payload = self.request("GET", "/api/ssh/instances")
         self.assertEqual(status, 200)
         self.assertEqual(payload["instances"][0]["proxy_port"], 7897)
+        self.assertEqual(payload["instances"][0]["remote_proxy_port"], 7897)
         self.assertEqual(payload["orphans"], orphan)
+
+    def test_recovered_port_survives_later_setup_failure_on_the_matching_record_only(self):
+        saved = self.seed()
+        sibling = replace(saved, name="Other", remote_proxy_port=27100)
+        store._write_instances([sibling, saved])
+        attempt = replace(saved, host=saved.host.upper(), work_dir="/unsaved")
+
+        def recover(instance, job):
+            instance.remote_proxy_port = 27101
+            return "managed"
+
+        def fail_setup(instance, job):
+            self.assertEqual(instance.remote_port, 27101)
+            raise Failure("simulated initialization failure")
+
+        job = Reporter()
+        with patch.object(flows, "test_local_clash") as local_check, \
+                patch.object(flows, "start_reverse_tunnel", side_effect=recover), \
+                patch.object(flows, "initialize_remote", side_effect=fail_setup):
+            # A changed address for the same label still needs a successful initialization.
+            for new_instance in (replace(saved, port=2222), replace(saved, user="other"), replace(saved, name="New")):
+                with self.subTest(new_instance=new_instance), self.assertRaisesRegex(Failure, "initialization failure"):
+                    flows.complete_setup(new_instance, job)
+                self.assertEqual(store.load_instances(), [sibling, saved])
+            local_check.reset_mock()
+            with self.assertRaisesRegex(Failure, "initialization failure"):
+                flows.complete_setup(attempt, job)
+            local_check.assert_called_once_with(job, saved.proxy_port)
+        self.assertEqual(store.load_instances(), [sibling, replace(saved, remote_proxy_port=27101)])
+        status, _, payload = self.request("GET", "/api/ssh/instances")
+        self.assertEqual(status, 200)
+        row = next(row for row in payload["instances"] if row["name"] == saved.name)
+        self.assertEqual((row["proxy_port"], row["remote_proxy_port"]), (7897, 27101))
+        self.assertEqual(row["terminal_id"], store.instance_id(saved))
+
+    def test_clone_carries_both_ports_and_legacy_records_keep_their_shape(self):
+        saved = self.seed()
+        saved.proxy_port = 7898
+        self.assertEqual(store.Instance.from_record(saved.to_record()).remote_port, 7898)
+        self.assertNotIn("RemoteProxyPort", saved.to_record())
+        saved.remote_proxy_port = 27102
+        store.save_instance(saved, Reporter())
+        with patch.object(flows, "require_tools"), patch.object(flows, "authenticate"), \
+                patch.object(flows, "complete_setup") as setup:
+            flows.initialize(Reporter(), "clone", saved.user, saved.host, 2222, saved.name)
+        updated = setup.call_args.args[0]
+        self.assertEqual((updated.proxy_port, updated.remote_port), (7898, 27102))
+        for invalid in (0, 65536):
+            with self.subTest(port=invalid), self.assertRaisesRegex(Failure, "远端代理端口"):
+                replace(saved, remote_proxy_port=invalid).validate()
 
     def test_stop_orphans_endpoint(self):
         self.seed()

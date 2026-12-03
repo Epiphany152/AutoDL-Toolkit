@@ -28,6 +28,11 @@ class Instance:
     display_order: int | None = None
     key_name: str = ""
     public_key: str = ""
+    remote_proxy_port: int | None = None
+
+    @property
+    def remote_port(self):
+        return int(self.proxy_port if self.remote_proxy_port is None else self.remote_proxy_port)
 
     @property
     def identity_path(self):
@@ -50,6 +55,8 @@ class Instance:
             raise Failure("SSH 端口不合法。")
         if not 1 <= int(self.proxy_port) <= 65535:
             raise Failure("代理端口不合法。")
+        if not 1 <= self.remote_port <= 65535:
+            raise Failure("远端代理端口不合法。")
         work_dir = str(self.work_dir or "").strip()
         if work_dir and (not work_dir.startswith("/") or "\n" in work_dir or "\r" in work_dir):
             raise Failure("远程工作目录必须是不含换行的绝对路径。")
@@ -57,9 +64,11 @@ class Instance:
 
     @classmethod
     def from_record(cls, record):
+        remote_port = record.get("RemoteProxyPort")
         return cls(name=str(record.get("Name") or ""), user=str(record.get("User") or ""),
                    host=str(record.get("Host") or ""), port=int(record.get("Port") or 22),
                    proxy_port=int(record.get("ProxyPort") or cfg.PROXY_PORT),
+                   remote_proxy_port=None if remote_port is None else int(remote_port),
                    work_dir=str(record.get("WorkDir") or ""),
                    key_name=str(record.get("IdentityFileName") or ""),
                    public_key=str(record.get("PublicKey") or ""),
@@ -75,6 +84,8 @@ class Instance:
             record["IdentityFileName"] = self.key_name
         if self.public_key:
             record["PublicKey"] = self.public_key
+        if self.remote_proxy_port is not None:
+            record["RemoteProxyPort"] = self.remote_port
         return record
 
 
@@ -186,6 +197,18 @@ def save_instance(instance, reporter):
             items.append(instance)
         _write_instances(items)
     reporter.log_only(f"Saved instance: {instance.name} {instance.target}:{instance.port}")
+
+
+def update_saved_remote_port(instance):
+    """先记下已验证的新转发；初始化的其他步骤仍可能失败。"""
+    with _instances_lock:
+        items = load_instances()
+        for saved in items:
+            if (saved.name.casefold() == instance.name.casefold() and saved.user == instance.user
+                    and saved.same_address(instance.host, instance.port) and saved.proxy_port == instance.proxy_port):
+                saved.remote_proxy_port = instance.remote_proxy_port
+                _write_instances(items)
+                return
 
 
 def _locate(items, host, port, name=None):

@@ -502,7 +502,7 @@ class TunnelLifecycleTests(TempPaths):
         self.instance = store.new_instance("root", "connect.example.com", 23456, "test")
         self.enterContext(patch("psutil.Process", return_value=self.FakeProcess()))
 
-    def mock_launches(self, count):
+    def mock_tunnel_processes(self):
         import psutil
         processes = {}
 
@@ -516,14 +516,18 @@ class TunnelLifecycleTests(TempPaths):
                 raise psutil.NoSuchProcess(pid)
             return processes[pid]
 
-        probes = [tunnel.ProxyProbe(tunnel.ProxyState.PROXY_ENDPOINT_UNREACHABLE),
-                  tunnel.ProxyProbe(tunnel.ProxyState.HEALTHY)]
-        self.enterContext(patch.object(tunnel, "test_remote_proxy", side_effect=probes * count))
-        self.enterContext(patch.object(tunnel, "remote_port_open", return_value=tunnel.PortProbe(tunnel.PortState.CLOSED)))
         self.enterContext(patch.object(tunnel, "require_tools", return_value={"ssh": "ssh.exe"}))
         self.enterContext(patch.object(tunnel, "_launch", side_effect=launch))
         self.enterContext(patch.object(tunnel.time, "sleep"))
         self.enterContext(patch("psutil.Process", side_effect=lookup))
+        return processes
+
+    def mock_launches(self, count):
+        processes = self.mock_tunnel_processes()
+        probes = [tunnel.ProxyProbe(tunnel.ProxyState.PROXY_ENDPOINT_UNREACHABLE),
+                  tunnel.ProxyProbe(tunnel.ProxyState.HEALTHY)]
+        self.enterContext(patch.object(tunnel, "test_remote_proxy", side_effect=probes * count))
+        self.enterContext(patch.object(tunnel, "remote_port_open", return_value=tunnel.PortProbe(tunnel.PortState.CLOSED)))
         return processes
 
     def use_legacy_record(self, instance, processes):
@@ -783,6 +787,12 @@ class TunnelLifecycleTests(TempPaths):
                 "curl: (7) Failed to connect to 127.0.0.1 port 7897 after 0 ms: "
                 "Couldn't connect to server")
 
+    def _connect_timeout_reply(self):
+        return (0, self._proxy_output("000", curl_code=28, http_connect="000",
+                                      time_connect="0.000079", time_appconnect="0.000000",
+                                      curl_version="curl 7.81.0"),
+                "curl: (28) Proxy CONNECT aborted due to timeout")
+
     def _assert_remote_reply_preserves_tunnel(self, reply, expected_state, expected_message):
         with patch.object(tunnel, "run_ssh", return_value=reply):
             result = tunnel.test_remote_proxy(self.instance)
@@ -814,6 +824,7 @@ class TunnelLifecycleTests(TempPaths):
         self.assertEqual(result.curl_version, "curl/8.5.0")
         self.assertIn("%{http_connect}", ssh.call_args.args[1])
         self.assertIn("%{time_appconnect}", ssh.call_args.args[1])
+        self.assertIn("--noproxy ''", ssh.call_args.args[1])
         self.assertIn("127.0.0.1:7898", ssh.call_args.args[1])
 
     def test_remote_proxy_distinguishes_http_403_and_429(self):
@@ -854,10 +865,9 @@ class TunnelLifecycleTests(TempPaths):
         self.assertEqual(result.http_connect, "503")
         self.assertIn("503", result.stderr_summary)
 
-    def test_timeout_dns_and_indefinite_curl_failures_preserve_original_tunnel(self):
+    def test_dns_and_indefinite_curl_failures_preserve_original_tunnel(self):
         cases = [
             (6, "Could not resolve host"),
-            (28, "Proxy CONNECT aborted due to timeout"),
             (35, "TLS failure with no verifiable CONNECT response"),
             (56, "Proxy CONNECT aborted"),
         ]
@@ -876,6 +886,314 @@ class TunnelLifecycleTests(TempPaths):
             reply = (0, output, "curl: unknown --write-out variable")
             with self.subTest(output=output):
                 self._assert_remote_reply_preserves_tunnel(reply, tunnel.ProxyState.UNKNOWN, "无法可靠判断")
+
+    def test_connect_timeout_reports_only_the_stage_observed_by_curl(self):
+        reply = self._connect_timeout_reply()
+        generic = self._proxy_output("000", curl_code=28, time_connect="0.000000", curl_version="curl 8.14.1")
+        cases = [(reply, "已连到远端代理端口"),
+                 ((0, generic.replace("\n", "\r\n"), "curl: (28) Connection timed out after 5014 milliseconds\r\n"),
+                  "远端 curl 代理请求超时")]
+        for response, message in cases:
+            with self.subTest(response=response), patch.object(tunnel, "run_ssh", return_value=response):
+                probe = tunnel.test_remote_proxy(self.instance)
+                self.assertIs(probe.state, tunnel.ProxyState.PROXY_TIMEOUT)
+                self.assertIn(message, tunnel.proxy_failure_message(probe))
+
+    def test_interrupted_or_unordered_timeout_probe_preserves_tunnel(self):
+        _, output, error = self._connect_timeout_reply()
+        for reply in (
+                (255, output, error),
+                (0, output.replace("AUTODL_PROXY_PROBE_END 28", ""), error),
+                (0, "AUTODL_PROXY_PROBE_END 28\n" + output, error)):
+            with self.subTest(reply=reply):
+                self._assert_remote_reply_preserves_tunnel(reply, tunnel.ProxyState.UNKNOWN, "无法可靠判断")
+
+    def test_timeout_after_connect_or_tls_preserves_the_upstream_failure(self):
+        for connect_status, tls_time in (("200", "0.000000"), ("000", "0.100000")):
+            output = self._proxy_output("000", curl_code=28, http_connect=connect_status, time_appconnect=tls_time)
+            with self.subTest(connect_status=connect_status, tls_time=tls_time):
+                self._assert_remote_reply_preserves_tunnel(
+                    (0, output, "curl: (28) Operation timed out"), tunnel.ProxyState.UPSTREAM_REQUEST_FAILED,
+                    "后续目标请求失败")
+
+    def test_connect_timeout_then_healthy_reuses_the_proxy(self):
+        timeout = self._connect_timeout_reply()
+        healthy = (0, self._proxy_output("200"), "")
+        with patch.object(tunnel, "run_ssh", side_effect=[timeout, healthy]), \
+                patch.object(tunnel.time, "sleep"), patch.object(tunnel, "stop_tunnel") as stop, \
+                patch.object(tunnel, "remote_port_open") as port, patch.object(tunnel, "_launch") as launch:
+            self.assertEqual(tunnel.start_reverse_tunnel(self.instance, Reporter()), "external")
+        stop.assert_not_called()
+        port.assert_not_called()
+        launch.assert_not_called()
+
+    def test_connect_timeout_then_refused_and_closed_rebuilds_once(self):
+        closed = (0, "AUTODL_PORT_PROBE 1\n", "bash: /dev/tcp/127.0.0.1/7897: Connection refused")
+        replies = [self._connect_timeout_reply(), self._endpoint_unreachable_reply(),
+                   closed, (0, self._proxy_output("200"), "")]
+        with patch.object(tunnel, "run_ssh", side_effect=replies) as ssh, \
+                patch.object(tunnel, "require_tools", return_value={"ssh": "ssh"}), \
+                patch.object(tunnel, "_launch", return_value=self.FakeProcess()) as launch, \
+                patch.object(tunnel.time, "sleep"):
+            self.assertEqual(tunnel.start_reverse_tunnel(self.instance, Reporter()), "managed")
+        self.assertIn("/dev/tcp/127.0.0.1/7897", ssh.call_args_list[2].args[1])
+        launch.assert_called_once()
+        self.assertTrue(tunnel._paths(self.instance)["pid"].is_file())
+
+    def _start_tunnel_before_wifi_switch(self):
+        processes = self.mock_tunnel_processes()
+        replies = [self._endpoint_unreachable_reply(),
+                   (0, "AUTODL_PORT_PROBE 1\n", "bash: /dev/tcp/127.0.0.1/7897: Connection refused"),
+                   (0, self._proxy_output("200"), "")]
+        with patch.object(tunnel, "run_ssh", side_effect=replies):
+            self.assertEqual(tunnel.start_reverse_tunnel(self.instance, Reporter()), "managed")
+        return processes
+
+    def _stale_listener(self, port_state, alternate_probe, stale_port=7897):
+        """Route only remote loopback probes. Any other remote command is unexpected."""
+        def run_ssh(instance, command, timeout):
+            port_match = re.search(r"/dev/tcp/127\.0\.0\.1/(\d+)", command)
+            if port_match:
+                port = int(port_match[1])
+                state = port_state(port)
+                if state is tunnel.PortState.OPEN:
+                    return 0, "AUTODL_PORT_PROBE 0\n", ""
+                if state is tunnel.PortState.CLOSED:
+                    return 0, "AUTODL_PORT_PROBE 1\n", f"bash: /dev/tcp/127.0.0.1/{port}: Connection refused"
+                return 255, "", "SSH connection lost during port check"
+            proxy = re.search(r"--proxy http://127\.0\.0\.1:(\d+)", command)
+            self.assertIsNotNone(proxy, command)
+            port = int(proxy[1])
+            if port == stale_port:
+                return self._connect_timeout_reply()
+            return alternate_probe(port)
+
+        return patch.object(tunnel, "run_ssh", side_effect=run_ssh)
+
+    def test_stale_listener_uses_checked_free_port_and_reuses_verified_tunnel(self):
+        processes = self._start_tunnel_before_wifi_switch()
+        old, = processes.values()
+        checked = []
+        verified = []
+
+        def port_state(port):
+            if port not in checked:
+                checked.append(port)
+            # The original listener and the first alternative are both occupied.
+            return tunnel.PortState.OPEN if port in checked[:2] else tunnel.PortState.CLOSED
+
+        def health_check(port):
+            if not verified:
+                self.assertEqual(self.instance.remote_port, 7897)
+                self.assertFalse(old.terminated)
+            self.assertIn(port, checked[2:])
+            verified.append(port)
+            return 0, self._proxy_output("200"), ""
+
+        with self._stale_listener(port_state, health_check):
+            self.assertEqual(tunnel.start_reverse_tunnel(self.instance, Reporter()), "managed")
+            selected = self.instance.remote_port
+            self.assertNotEqual(selected, 7897)
+            self.assertEqual(self.instance.proxy_port, 7897)
+            self.assertEqual(verified, [selected])
+            self.assertEqual(checked[0], 7897)
+            self.assertEqual(len(processes), 2)
+            new = list(processes.values())[-1]
+            forwarding = new.arguments[new.arguments.index("-R") + 1]
+            self.assertEqual(forwarding, f"127.0.0.1:{selected}:127.0.0.1:7897")
+            saved = store.Instance.from_record(self.instance.to_record())
+            self.assertEqual(tunnel.start_reverse_tunnel(saved, Reporter()), "managed")
+            self.assertEqual(verified, [selected, selected])
+            self.assertEqual(len(processes), 2)
+        self.assertEqual(tunnel.tunnel_status(saved)["pid"], new.pid)
+        self.assertFalse(old.terminated)
+        self.assertEqual([item["pid"] for item in tunnel.list_orphans([saved])], [old.pid])
+        self.assertTrue(tunnel.stop_tunnel(saved, Reporter()))
+        self.assertTrue(new.terminated)
+        self.assertFalse(old.terminated)
+
+    def test_another_wifi_switch_skips_the_stale_alternate_port(self):
+        processes = self._start_tunnel_before_wifi_switch()
+        used = {7897}
+
+        def port_state(port):
+            # Earlier remote listeners have closed, but their local SSH processes are still alive.
+            return tunnel.PortState.OPEN if port == self.instance.remote_port else tunnel.PortState.CLOSED
+
+        def proxy_reply(port):
+            if port == self.instance.remote_port:
+                return self._connect_timeout_reply()
+            return 0, self._proxy_output("200"), ""
+
+        with self._stale_listener(port_state, proxy_reply):
+            for _ in range(3):
+                self.assertEqual(tunnel.start_reverse_tunnel(self.instance, Reporter()), "managed")
+                self.assertNotIn(self.instance.remote_port, used)
+                used.add(self.instance.remote_port)
+        self.assertEqual(len(processes), 4)
+        self.assertTrue(all(not process.terminated for process in processes.values()))
+        self.assertEqual(self.instance.proxy_port, 7897)
+        self.assertEqual(tunnel.tunnel_status(self.instance)["pid"], list(processes)[-1])
+
+    def test_reconnect_with_unsaved_port_recovers_only_the_verified_alternate(self):
+        processes = self._start_tunnel_before_wifi_switch()
+        saved_record = self.instance.to_record()
+
+        def initially_free(port):
+            return tunnel.PortState.OPEN if port == 7897 else tunnel.PortState.CLOSED
+
+        healthy = (0, self._proxy_output("200"), "")
+        with self._stale_listener(initially_free, lambda port: healthy):
+            self.assertEqual(tunnel.start_reverse_tunnel(self.instance, Reporter()), "managed")
+        selected = self.instance.remote_port
+        new = processes[tunnel.tunnel_status(self.instance)["pid"]]
+        before = tunnel._paths(self.instance)["pid"].read_bytes()
+        health_checks = []
+        restored = store.Instance.from_record(saved_record)
+
+        def confirm_health(port):
+            self.assertEqual(restored.remote_port, 7897)
+            health_checks.append(port)
+            return healthy
+
+        with self._stale_listener(lambda port: tunnel.PortState.OPEN, confirm_health):
+            self.assertEqual(tunnel.start_reverse_tunnel(restored, Reporter()), "managed")
+        self.assertEqual(health_checks, [selected])
+        self.assertEqual(restored.remote_port, selected)
+        self.assertEqual(tunnel.tunnel_status(restored)["pid"], new.pid)
+        self.assertEqual(tunnel._paths(restored)["pid"].read_bytes(), before)
+        self.assertEqual(len(processes), 2)
+
+        # The old forward vanishes during a successful health check; the saved PID has been reused.
+        def replaced_during_check(port):
+            self.assertEqual(port, selected)
+            new.started_at += 30
+            return healthy
+
+        restored = store.Instance.from_record(saved_record)
+        with self._stale_listener(lambda port: tunnel.PortState.OPEN, replaced_during_check):
+            with self.assertRaises(Failure):
+                tunnel.start_reverse_tunnel(restored, Reporter())
+        self.assertEqual(restored.remote_port, 7897)
+
+        # On the next retry the PID already mismatches, so even the health probe must be skipped.
+        restored = store.Instance.from_record(saved_record)
+        with self._stale_listener(lambda port: tunnel.PortState.OPEN, self.fail):
+            with self.assertRaises(Failure):
+                tunnel.start_reverse_tunnel(restored, Reporter())
+        self.assertEqual(restored.remote_port, 7897)
+        self.assertTrue(all(not process.terminated for process in processes.values()))
+        self.assertEqual(len(processes), 2)
+
+    def test_return_to_original_wifi_reuses_original_port_after_health_check(self):
+        processes = self._start_tunnel_before_wifi_switch()
+        original, = processes.values()
+        healthy = (0, self._proxy_output("200"), "")
+        with self._stale_listener(lambda port: tunnel.PortState.OPEN if port == 7897 else tunnel.PortState.CLOSED,
+                                  lambda port: healthy):
+            self.assertEqual(tunnel.start_reverse_tunnel(self.instance, Reporter()), "managed")
+        previous = self.instance.remote_port
+        self.assertNotEqual(previous, 7897)
+
+        def recovered(port):
+            self.assertEqual(port, 7897)
+            self.assertEqual(self.instance.remote_port, previous)
+            return healthy
+
+        with self._stale_listener(lambda port: tunnel.PortState.OPEN, recovered, stale_port=previous):
+            self.assertEqual(tunnel.start_reverse_tunnel(self.instance, Reporter()), "managed")
+        self.assertEqual(self.instance.remote_port, 7897)
+        self.assertEqual(tunnel.tunnel_status(self.instance)["pid"], original.pid)
+        self.assertEqual(len(processes), 2)
+
+    def test_unavailable_alternate_ports_preserve_tunnel_and_record(self):
+        processes = self._start_tunnel_before_wifi_switch()
+        old, = processes.values()
+        pid_file = tunnel._paths(self.instance)["pid"]
+        before = pid_file.read_bytes()
+        for state in (tunnel.PortState.OPEN, tunnel.PortState.UNKNOWN):
+            checked = []
+
+            def port_state(port):
+                checked.append(port)
+                return tunnel.PortState.OPEN if port == 7897 else state
+
+            with self.subTest(candidate_state=state), self._stale_listener(port_state, self.fail):
+                with self.assertRaises(Failure):
+                    tunnel.start_reverse_tunnel(self.instance, Reporter())
+                self.assertTrue(any(port != 7897 for port in checked))
+                self.assertEqual(pid_file.read_bytes(), before)
+                self.assertFalse(old.terminated)
+                self.assertEqual(len(processes), 1)
+                self.assertEqual(self.instance.remote_port, 7897)
+
+    def test_failed_alternate_health_check_rolls_back_only_new_process(self):
+        processes = self._start_tunnel_before_wifi_switch()
+        old, = processes.values()
+        original_record = tunnel._paths(self.instance)["pid"]
+        before = original_record.read_bytes()
+
+        def port_state(port):
+            return tunnel.PortState.OPEN if port == 7897 else tunnel.PortState.CLOSED
+
+        def unavailable(port):
+            return 0, self._proxy_output("403"), ""
+
+        with self._stale_listener(port_state, unavailable):
+            with self.assertRaises(Failure):
+                tunnel.start_reverse_tunnel(self.instance, Reporter())
+        self.assertEqual(self.instance.remote_port, 7897)
+        self.assertEqual(original_record.read_bytes(), before)
+        self.assertEqual(list(config.TUNNEL_DIR.glob("*.pid")), [original_record])
+        self.assertFalse(old.terminated)
+        self.assertGreater(len(processes), 1)
+        self.assertTrue(all(p.terminated for p in processes.values() if p is not old))
+
+    def test_cancel_during_alternate_health_check_rolls_back_without_switching(self):
+        processes = self._start_tunnel_before_wifi_switch()
+        old, = processes.values()
+        reporter = Reporter()
+
+        def port_state(port):
+            return tunnel.PortState.OPEN if port == 7897 else tunnel.PortState.CLOSED
+
+        def cancel_then_respond(port):
+            reporter.cancel_requested = True
+            return 0, self._proxy_output("200"), ""
+
+        with self._stale_listener(port_state, cancel_then_respond):
+            with self.assertRaises(Cancelled):
+                tunnel.start_reverse_tunnel(self.instance, reporter)
+        self.assertEqual(self.instance.remote_port, 7897)
+        self.assertFalse(old.terminated)
+        self.assertTrue(list(processes.values())[-1].terminated)
+        self.assertEqual(list(config.TUNNEL_DIR.glob("*.pid")), [tunnel._paths(self.instance)["pid"]])
+
+    def test_asymmetric_forward_rejects_changed_local_destination_even_as_orphan(self):
+        processes = self.mock_launches(1)
+        instance = replace(self.instance, remote_proxy_port=17897)
+        tunnel.start_reverse_tunnel(instance, Reporter())
+        process, = processes.values()
+        args = process.arguments
+        args[args.index("-R") + 1] = "127.0.0.1:17897:127.0.0.1:7898"
+        self.assertFalse(tunnel.stop_tunnel(instance, Reporter()))
+        self.assertEqual(tunnel.stop_orphans([], Reporter()), 0)
+        self.assertFalse(process.terminated)
+
+    def test_connect_timeout_retry_can_be_cancelled(self):
+        reporter = Reporter()
+
+        def cancel_during_wait(seconds):
+            reporter.cancel_requested = True
+
+        with patch.object(tunnel, "run_ssh", return_value=self._connect_timeout_reply()) as ssh, \
+                patch.object(tunnel.time, "sleep", side_effect=cancel_during_wait), \
+                patch.object(tunnel, "stop_tunnel") as stop, patch.object(tunnel, "_launch") as launch:
+            with self.assertRaises(Cancelled):
+                tunnel.start_reverse_tunnel(self.instance, reporter)
+        ssh.assert_called_once()
+        stop.assert_not_called()
+        launch.assert_not_called()
 
     def test_curl_7_alone_is_not_enough_for_automatic_recovery(self):
         for error in (

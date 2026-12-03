@@ -17,7 +17,9 @@ DOWNLOAD_PROGRESS = re.compile(r"^CODEX_PROGRESS (\d+) (\d+)$")
 def remote_init_command(instance):
     script = REMOTE_INIT.read_text(encoding="utf-8").replace("\r\n", "\n")
     encoded = base64.b64encode(script.encode("utf-8")).decode("ascii")
-    environment = f"AUTODL_PROXY_PORT={int(instance.proxy_port)} "
+    environment = f"AUTODL_PROXY_PORT={instance.remote_port} "
+    if instance.remote_port != int(instance.proxy_port):
+        environment = "AUTODL_REQUIRE_PROXY=1 " + environment
     return f"printf '%s' '{encoded}' | base64 -d | {environment}bash"
 
 
@@ -49,7 +51,7 @@ def device_code_login(instance, reporter, timeout=1200):
     reporter.step("启动 Codex 设备代码登录")
     reporter.warn("接下来会显示一次性设备验证码。请在浏览器中打开链接完成授权，不要把验证码发给任何人。")
     reporter.info("设备代码登录的输出只显示在本页面，不写入会话日志。")
-    port = int(instance.proxy_port)
+    port = instance.remote_port
     probe = test_remote_proxy(instance)
     if probe.state is not ProxyState.HEALTHY:
         raise Failure("无法安全启动 Codex 设备代码登录：" + proxy_failure_message(probe))

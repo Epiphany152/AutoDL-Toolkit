@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import tempfile
 import time
@@ -18,6 +19,29 @@ else:
 
 @unittest.skipUnless(BASH and Path(BASH).is_file(), "需要 Bash 或 Git Bash")
 class InstallIsolationTests(unittest.TestCase):
+    def test_lost_alternate_port_stops_before_codex_can_inherit_the_old_proxy(self):
+        with tempfile.TemporaryDirectory() as td, socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))  # Keep this test port unavailable for listening.
+            home = Path(td)
+            codex = home / ".local" / "bin" / "codex"
+            codex.parent.mkdir(parents=True)
+            codex.write_bytes(b'#!/bin/sh\ntouch "$HOME/invoked"\necho fixture\n')
+            codex.chmod(0o755)
+            env = dict(os.environ, USERPROFILE=str(home), AUTODL_PROXY_PORT=str(reserved.getsockname()[1]),
+                       BASH_ENV="")
+            env.pop("AUTODL_REQUIRE_PROXY", None)
+            command = [str(BASH), "--noprofile", "--norc", "-c",
+                       'export HOME="$PWD" PATH="$PWD/.local/bin:/usr/bin:/bin"; '
+                       'export http_proxy=http://127.0.0.1:7897; export HTTPS_PROXY="$http_proxy"; exec bash "$1"',
+                       "test", SCRIPT.as_posix()]
+            result = subprocess.run(command, env=dict(env, AUTODL_REQUIRE_PROXY="1"), cwd=home,
+                                    capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 23, result.stderr)
+            self.assertFalse((home / "invoked").exists())
+            standalone = subprocess.run(command, env=env, cwd=home, capture_output=True, timeout=30)
+            self.assertEqual(standalone.returncode, 0, standalone.stderr)
+            self.assertTrue((home / "invoked").is_file())
+
     def test_concurrent_installers_keep_private_files_and_clean_up_on_error(self):
         def bash_path(path):
             if os.name == "nt":

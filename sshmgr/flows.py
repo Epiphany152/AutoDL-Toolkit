@@ -9,7 +9,8 @@ from .identity import UnusableKey, default_key, ensure_key_pair
 from .keys import install_public_key, revoke_public_key, test_key_auth
 from .proc import require_tools
 from .sshconfig import update_alias
-from .store import load_instances, new_instance, previous_record, save_instance, shares_authorization
+from .store import (load_instances, new_instance, previous_record, save_instance, shares_authorization,
+                    update_saved_remote_port)
 from .tunnel import start_reverse_tunnel, test_local_clash
 
 
@@ -21,7 +22,10 @@ def connection_info(instance):
 def complete_setup(instance, job, auth=None):
     """对应 Complete-InstanceSetup -FullInitialization。"""
     test_local_clash(job, instance.proxy_port)
+    previous_port = instance.remote_port
     proxy_source = start_reverse_tunnel(instance, job)
+    if instance.remote_port != previous_port:
+        update_saved_remote_port(instance)
 
     job.step("执行远程环境检查与幂等初始化")
     initialize_remote(instance, job)
@@ -90,6 +94,7 @@ def initialize(job, mode, user, host, port, name, auth=None):
         instance.key_name = previous.key_name
         instance.work_dir = previous.work_dir
         instance.proxy_port = previous.proxy_port
+        instance.remote_proxy_port = previous.remote_proxy_port
     else:
         instance.key_name = default_key().name
     job.info(f"实例：{instance.name}（{instance.target}:{instance.port}）")

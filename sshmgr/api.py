@@ -206,7 +206,8 @@ def instances():
             alias = False
         rows.append({"terminal_id": instance_id(item),
                      "name": item.name, "user": item.user, "host": item.host, "port": int(item.port),
-                     "proxy_port": int(item.proxy_port), "work_dir": item.work_dir,
+                     "proxy_port": int(item.proxy_port), "remote_proxy_port": item.remote_port,
+                     "work_dir": item.work_dir,
                      "updated_at": item.updated_at, "identity_file": str(item.identity_path),
                      "tunnel": tunnel_status(item), "alias": alias})
     try:

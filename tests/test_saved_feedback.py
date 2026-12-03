@@ -50,6 +50,24 @@ class SavedFeedbackTests(unittest.TestCase):
         asset = "ssh/index.html" if url.path == "/ssh" else url.path.removeprefix("/assets/")
         route.fulfill(path=FRONTEND / asset)
 
+    def test_card_distinguishes_local_process_and_remote_proxy_after_reconnect(self):
+        self.row.get_by_role("button", name="连接信息").click()
+        details = self.row.locator(".instance-info")
+        local_address = details.locator('dt:text-is("本机 Clash") + dd')
+        remote_address = details.locator('dt:text-is("远端代理") + dd')
+        expect(self.row.locator(".tag.off")).to_have_text("本机隧道进程未运行")
+        expect(local_address).to_have_text("127.0.0.1:7897")
+        expect(remote_address).to_have_text("127.0.0.1:7897")
+
+        instance = self.responses["instances"][1]["instances"][0]
+        instance.update(tunnel={"running": True, "pid": 1234}, remote_proxy_port=17897)
+        self.page.get_by_role("button", name="刷新").click()
+        active = self.row.locator(".tag.on")
+        expect(active).to_have_text("本机隧道进程运行中 · PID 1234")
+        expect(active).to_have_attribute("title", "刷新会检查本机 SSH 进程。点击「连接」可检查远端代理是否可用。")
+        expect(remote_address).to_have_text("127.0.0.1:17897")
+        expect(local_address).to_have_text("127.0.0.1:7897")
+
     def test_tunnel_warning_replaced_by_error_gets_new_three_seconds(self):
         self.responses["tunnel/stop"] = (200, {"stopped": False, "messages": [
             {"level": "warn", "text": "没有找到管理器为该实例启动、且仍在运行的隧道进程。"}]})

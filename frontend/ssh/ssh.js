@@ -221,20 +221,19 @@ function renderInstances() {
     grip.setAttribute("aria-label", `调整 ${item.name || item.host} 的顺序，上下方向键移动`);
     head.append(grip);
     const tags = element("div", "tags"), tunnel = item.tunnel || {};
-    if (tunnel.running === null || tunnel.running === undefined) tags.append(element("span", "tag unknown", "隧道进程状态未知"));
-    else {
-      const status = tunnel.running
-        ? element("span", "tag on", `SSH 隧道进程运行中 · PID ${tunnel.pid}`)
-        : element("span", "tag off", "SSH 隧道进程未运行");
-      status.title = "此状态仅表示本地 SSH 进程是否存在；远程代理可用性以连接任务中的 ChatGPT HTTP 健康检查为准。";
-      tags.append(status);
-    }
+    let status;
+    if (tunnel.running === true) status = element("span", "tag on", `本机隧道进程运行中 · PID ${tunnel.pid}`);
+    else if (tunnel.running === false) status = element("span", "tag off", "本机隧道进程未运行");
+    else status = element("span", "tag unknown", "本机隧道进程状态未知");
+    status.title = "刷新会检查本机 SSH 进程。点击「连接」可检查远端代理是否可用。";
+    tags.append(status);
     if (item.alias) tags.append(element("span", "tag alias", `${alias} 指向此实例`));
     const actions = element("div", "instance-actions");
     actions.append(actionButton("连接", "connect", "primary"), actionButton("终端", "terminal"), actionButton("Codex 认证", "auth"), actionButton("连接信息", "info"),
       actionButton("停止隧道", "stop"), actionButton("删除…", "delete", "quiet-danger"));
     const info = SSH.infoRows([["主机名", `${item.user}@${item.host}`], ["SSH 端口", String(item.port)],
-      ["代理端口", `127.0.0.1:${item.proxy_port}`], ["身份文件", item.identity_file || SSH.meta?.key_path || "—"],
+      ["本机 Clash", `127.0.0.1:${item.proxy_port}`], ["远端代理", `127.0.0.1:${item.remote_proxy_port ?? item.proxy_port}`],
+      ["身份文件", item.identity_file || SSH.meta?.key_path || "—"],
       ...(item.work_dir ? [["远程目录", item.work_dir]] : []),
       ["SSH 别名", item.alias ? `${alias}（当前指向此实例）` : `${alias} 未指向此实例`]]);
     info.classList.add("instance-info");

@@ -231,6 +231,9 @@ if proxy_port_open; then
     export NO_PROXY="localhost,127.0.0.1,::1"
     export no_proxy="$NO_PROXY"
     echo "[OK] 远程代理端口可连接；当前初始化进程已启用代理。"
+elif [ "${AUTODL_REQUIRE_PROXY:-0}" = 1 ]; then
+    echo "[ERROR] 远端备用代理端口 $PROXY_PORT 已断开。请在工作台重新连接实例后继续初始化。"
+    exit 23
 else
     clear_managed_proxy_environment
     echo "[WARN] 远程代理端口 $PROXY_PORT 当前不可连接；本次 Shell 不启用管理器代理变量。"

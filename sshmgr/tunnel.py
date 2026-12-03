@@ -4,7 +4,7 @@ import os
 import re
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 
 from . import config as cfg
@@ -18,6 +18,8 @@ from .store import load_instances, safe_name
 READY_TIMEOUT = 90
 # 端口释放与启动后的健康检查分别计时，探测和 sleep 都计入各预算。
 PORT_RELEASE_TIMEOUT = 30
+# 旧网络留下的监听可以持续数分钟。在远端回环地址上依次检查少量备用端口。
+ALTERNATE_REMOTE_PORTS = range(17897, 17901)
 
 _PROXY_BEGIN = "AUTODL_PROXY_PROBE_BEGIN"
 _PROXY_METRICS = "AUTODL_PROXY_PROBE_METRICS"
@@ -36,6 +38,7 @@ class ProxyState(str, Enum):
     HEALTHY = "HEALTHY"
     UPSTREAM_HTTP_ERROR = "UPSTREAM_HTTP_ERROR"
     PROXY_CONNECT_REJECTED = "PROXY_CONNECT_REJECTED"
+    PROXY_TIMEOUT = "PROXY_TIMEOUT"
     UPSTREAM_REQUEST_FAILED = "UPSTREAM_REQUEST_FAILED"
     PROXY_ENDPOINT_UNREACHABLE = "PROXY_ENDPOINT_UNREACHABLE"
     SSH_FAILED = "SSH_FAILED"
@@ -84,6 +87,11 @@ def proxy_failure_message(probe):
     elif probe.state is ProxyState.PROXY_CONNECT_REJECTED:
         message = (f"代理已明确拒绝 CONNECT（HTTP {probe.http_connect or '未知'}）；"
                    "代理已经作出响应，不能据此认定 SSH 隧道损坏。")
+    elif probe.state is ProxyState.PROXY_TIMEOUT:
+        if probe.time_connect and "proxy connect aborted due to timeout" in probe.stderr_summary.casefold():
+            message = "已连到远端代理端口，等待 HTTP CONNECT 响应超时。"
+        else:
+            message = "远端 curl 代理请求超时，未收到 HTTP CONNECT 响应。"
     elif probe.state is ProxyState.UPSTREAM_REQUEST_FAILED:
         message = "代理 CONNECT 已建立或 TLS 已完成，但后续目标请求失败；不应停止原有隧道。"
     elif probe.state is ProxyState.PROXY_ENDPOINT_UNREACHABLE:
@@ -104,7 +112,7 @@ def test_local_clash(reporter, port=None):
     reporter.step(f"检查 Clash Verge 本地代理 127.0.0.1:{port}")
     code, out, err = run([require_tools()["curl"], "-sS", "-o", os.devnull, "-w", "%{http_code}",
                           "--connect-timeout", "8", "--max-time", "15",
-                          "--proxy", f"http://127.0.0.1:{port}", "https://chatgpt.com"], timeout=30)
+                          "--noproxy", "", "--proxy", f"http://127.0.0.1:{port}", "https://chatgpt.com"], timeout=30)
     status = out.strip()
     if code != 0 or status != "200":
         raise Failure(f"本地 Clash 代理未通过 ChatGPT 健康检查（HTTP {status or '未知'}）。"
@@ -118,9 +126,9 @@ def test_remote_proxy(instance, timeout=45):
     command = (
         f"printf '%s ' '{_PROXY_VERSION}'; curl --version 2>/dev/null | head -n 1; "
         f"printf '%s\\n' '{_PROXY_BEGIN}'; "
-        f"curl -sS -o /dev/null -w '\\n{_PROXY_METRICS} %{{http_code}} %{{http_connect}} "
+        f"LC_ALL=C curl -sS -o /dev/null -w '\\n{_PROXY_METRICS} %{{http_code}} %{{http_connect}} "
         "%{time_connect} %{time_appconnect}\\n' --connect-timeout 5 --max-time 10 "
-        f"--proxy http://127.0.0.1:{int(instance.proxy_port)} https://chatgpt.com; "
+        f"--noproxy '' --proxy http://127.0.0.1:{instance.remote_port} https://chatgpt.com; "
         "curl_status=$?; "
         f"printf '%s %s\\n' '{_PROXY_END}' \"$curl_status\""
     )
@@ -128,8 +136,9 @@ def test_remote_proxy(instance, timeout=45):
         ssh_code, out, err = run_ssh(instance, command, timeout=timeout)
     except Failure as error:
         return ProxyProbe(ProxyState.SSH_FAILED, detail=str(error))
+    out = (out or "").replace("\r\n", "\n")
     detail = _probe_detail(out, err)
-    version_match = _PROXY_VERSION_RE.search(out or "")
+    version_match = _PROXY_VERSION_RE.search(out)
     curl_version = (version_match.group(1) or "") if version_match else ""
     stderr_summary = tail(err or "", lines=3)
     if ssh_code == 124:
@@ -137,13 +146,13 @@ def test_remote_proxy(instance, timeout=45):
                            stderr_summary=stderr_summary, curl_version=curl_version)
 
     # 没有开始标记不能证明远程命令已执行；开始后没有结束标记则输出不完整。
-    started = _PROXY_BEGIN_RE.search(out or "") is not None
-    ended = _PROXY_END_RE.search(out or "")
-    if not started:
+    started = _PROXY_BEGIN_RE.search(out)
+    ended = _PROXY_END_RE.search(out)
+    if started is None:
         state = ProxyState.UNKNOWN if ssh_code == 0 else ProxyState.SSH_FAILED
         return ProxyProbe(state, detail=detail or f"SSH 退出码：{ssh_code}",
                            stderr_summary=stderr_summary, curl_version=curl_version)
-    if ended is None:
+    if ended is None or ssh_code != 0:
         return ProxyProbe(ProxyState.UNKNOWN, detail=detail,
                            stderr_summary=stderr_summary, curl_version=curl_version)
 
@@ -157,8 +166,8 @@ def test_remote_proxy(instance, timeout=45):
                            curl_version=curl_version)
 
     # 不支持的 --write-out 变量、字段缺失及非数值输出一律不可用于恢复决策。
-    metrics = _PROXY_METRICS_RE.search(out or "")
-    if metrics is None:
+    metrics = _PROXY_METRICS_RE.search(out)
+    if metrics is None or not (started.end() <= metrics.start() < ended.start()):
         return completed(ProxyState.UNKNOWN)
     raw_http, raw_connect, raw_time_connect, raw_time_appconnect = metrics.groups()
     if not re.fullmatch(r"\d{3}", raw_http) or not re.fullmatch(r"\d{3}", raw_connect):
@@ -177,11 +186,14 @@ def test_remote_proxy(instance, timeout=45):
         return completed(ProxyState.UPSTREAM_REQUEST_FAILED, http_status)
     if http_connect != "000":
         return completed(ProxyState.PROXY_CONNECT_REJECTED, http_status)
+    if curl_code == 28:
+        # 不同 curl 版本在 CONNECT 超时时会给出不同的 TCP 耗时。
+        return completed(ProxyState.PROXY_TIMEOUT, http_status)
     if curl_code == 0:
         return completed(ProxyState.UNKNOWN, http_status)
 
     # 恢复候选必须同时具备端点拒绝、指标和 stderr 对象三种证据；端口 CLOSED 另行确认。
-    port = int(instance.proxy_port)
+    port = instance.remote_port
     endpoint = re.search(rf"127\.0\.0\.1(?::{port}|\s+port\s+{port})(?!\d)", err or "", re.I)
     connect_error = re.search(r"Failed to connect|Couldn't connect to server|Connection refused", err or "", re.I)
     if (curl_code == 7 and time_connect == 0 and time_appconnect == 0
@@ -192,7 +204,7 @@ def test_remote_proxy(instance, timeout=45):
 
 def remote_port_open(instance, timeout=15):
     """Bash TCP 成功才是 OPEN；只有目标地址 Connection refused 才是 CLOSED。"""
-    port = int(instance.proxy_port)
+    port = instance.remote_port
     target = f"/dev/tcp/127.0.0.1/{port}"
     command = (
         f"LC_ALL=C timeout 3 bash -c 'exec 3<>{target}'; "
@@ -203,6 +215,7 @@ def remote_port_open(instance, timeout=15):
         code, out, err = run_ssh(instance, command, timeout=timeout)
     except Failure as error:
         return PortProbe(PortState.UNKNOWN, str(error))
+    out = (out or "").replace("\r\n", "\n")
     detail = _probe_detail(out, err)
     if code == 124:
         detail = (detail + "\n" if detail else "") + "本地 SSH 端口探测超时。"
@@ -226,15 +239,17 @@ def remote_port_open(instance, timeout=15):
     return PortProbe(PortState.UNKNOWN, detail)
 
 
-def _endpoint_tag(user, host, ssh_port, proxy_port):
+def _endpoint_tag(user, host, ssh_port, proxy_port, remote_port):
     endpoint = f"{user}@{host.casefold()}:{int(ssh_port)}/{int(proxy_port)}"
+    if int(remote_port) != int(proxy_port):
+        endpoint += f"/remote:{int(remote_port)}"
     return hashlib.sha256(endpoint.encode("utf-8")).hexdigest()[:32]
 
 
 def _paths(instance):
     # 名称区分同地址的实例记录。连接摘要使孤儿清理也能从 SSH 参数核对端点。
     label = hashlib.sha256(instance.name.casefold().encode("utf-8")).hexdigest()[:32]
-    endpoint = _endpoint_tag(instance.user, instance.host, instance.port, instance.proxy_port)
+    endpoint = _endpoint_tag(instance.user, instance.host, instance.port, instance.proxy_port, instance.remote_port)
     stem = f"v2.{label}.{endpoint}-{int(instance.port)}"
     return {"pid": cfg.TUNNEL_DIR / f"{stem}.pid", "log": cfg.LOG_DIR / f"tunnel-{stem}.log",
             "stdout": cfg.LOG_DIR / f"tunnel-{stem}.stdout.log", "stderr": cfg.LOG_DIR / f"tunnel-{stem}.stderr.log"}
@@ -266,6 +281,8 @@ def _instance_records(instance):
     pid_file = _paths(instance)["pid"]
     if pid_file.is_file():
         yield pid_file, _managed_process(pid_file, instance)
+    if instance.remote_port != int(instance.proxy_port):
+        return  # 旧版 PID 仅管理本地、远端端口相同的隧道。
     legacy = _legacy_pid(instance)
     if len(legacy.name) > 255 or not legacy.is_file():
         return
@@ -360,7 +377,7 @@ def _tunnel_failure(port, details):
     """SSH 因远端端口被占用而退出时，给出可操作的提示而不是只抛 ssh 原文。"""
     if "remote port forwarding failed" in details.casefold():
         return Failure(f"远程 {port} 端口已被占用，SSH 无法建立反向转发。"
-                       f"请关闭占用该端口的旧 SSH / VS Code / Jupyter 会话，或重启实例后重试。详情：{details}")
+                       f"请核对使用该端口的转发会话，待端口释放后再点「连接」。详情：{details}")
     return Failure(f"SSH 隧道进程已退出。详情：{details}")
 
 
@@ -438,13 +455,70 @@ def _wait_for_closed_port(instance, reporter, port):
         time.sleep(min(1, remaining))
 
 
-def start_reverse_tunnel(instance, reporter):
-    """建立或复用代理，并标明本地是否有对应的受管隧道。"""
+def _try_alternate_tunnel(candidate, reporter):
     import psutil
 
-    port = int(instance.proxy_port)
+    port = candidate.remote_port
+    reporter.check_cancel()
+    availability = remote_port_open(candidate, timeout=10)
+    if availability.state is PortState.OPEN:
+        # 上次可能已建好备用隧道，但尚未保存实例。只复用能确认归属的旧转发。
+        try:
+            owned = _owned_process(candidate)
+            if owned is None:
+                return False
+            health = test_remote_proxy(candidate, timeout=15)
+            reporter.check_cancel()
+            return health.state is ProxyState.HEALTHY and owned == _owned_process(candidate)
+        except (psutil.Error, OSError, Failure):
+            return False
+    if availability.state is not PortState.CLOSED:
+        raise Failure(f"无法确认远端备用端口 {port} 的状态，保留原配置。详情：{availability.detail}")
+    # 候选端口已释放，本地旧进程可能仍在等待网络；不要覆盖其记录。
+    pid_file = _paths(candidate)["pid"]
+    if pid_file.exists():
+        _stop_instance_record(pid_file, None, reporter)
+        if pid_file.exists():
+            return False
+    if next(_instance_records(candidate), None) is not None:
+        return False
+    _launch_and_verify_tunnel(candidate, reporter)
+    return True
+
+
+def _start_alternate_tunnel(instance, reporter):
+    reporter.warn(f"远端 {instance.remote_port} 仍在监听，代理连续两次超时。将保留旧转发并检查备用端口。")
+    for port in dict.fromkeys((int(instance.proxy_port), *ALTERNATE_REMOTE_PORTS)):
+        if port == instance.remote_port:
+            continue
+        candidate = replace(instance, remote_proxy_port=port)
+        if _try_alternate_tunnel(candidate, reporter):
+            instance.remote_proxy_port = None if port == int(instance.proxy_port) else port
+            reporter.ok(f"已切换到远端代理 127.0.0.1:{port}，继续使用本机 Clash 端口 {instance.proxy_port}。")
+            return "managed"
+    raise Failure("未找到空闲端口或可复用的备用隧道，已保留原隧道。请在实例终端用 ss -ltnp 核对监听。")
+
+
+def start_reverse_tunnel(instance, reporter):
+    """建立或复用代理，并标明本地是否有对应的受管隧道。"""
+    port = instance.remote_port
     reporter.step(f"检查 AutoDL 端口 {port} 是否已经能通过代理访问 ChatGPT")
     probe = test_remote_proxy(instance)
+    if probe.state is ProxyState.PROXY_TIMEOUT:
+        reporter.warn(proxy_failure_message(probe))
+        reporter.step(f"稍后复查远端代理 {port}，确认是否只是短暂中断")
+        time.sleep(2)
+        reporter.check_cancel()
+        probe = test_remote_proxy(instance, timeout=15)
+        reporter.check_cancel()
+        if probe.state is ProxyState.PROXY_TIMEOUT:
+            availability = remote_port_open(instance)
+            if availability.state is PortState.OPEN:
+                return _start_alternate_tunnel(instance, reporter)
+            if availability.state is not PortState.CLOSED:
+                raise Failure(f"无法确认远端 {port} 的监听状态，保留原隧道。详情：{availability.detail}")
+            # 旧监听刚刚消失。重走常规探测，再决定是否在原端口启动。
+            probe = test_remote_proxy(instance, timeout=15)
     if probe.state is ProxyState.HEALTHY:
         reporter.ok("远程代理已经可用，复用现有代理，不重复启动、不终止任何进程。")
         return {True: "managed", False: "external", None: "unknown"}[tunnel_status(instance)["running"]]
@@ -457,19 +531,26 @@ def start_reverse_tunnel(instance, reporter):
         _wait_for_closed_port(instance, reporter, port)
     except Failure as error:
         raise Failure(f"{error} 原有本地隧道未被停止或清理。") from None
+    reporter.check_cancel()
     stop_tunnel(instance, reporter)
-    paths = _paths(instance)
     if next(_instance_records(instance), None) is not None:
         raise Failure("之前的 SSH 隧道进程未能安全停止，已取消重复启动。请检查本地隧道日志或重启工具后重试。")
+    return _launch_and_verify_tunnel(instance, reporter)
 
-    reporter.step(f"启动 SSH 反向隧道（本地 Clash {port} -> 远程 127.0.0.1:{port}）")
+
+def _launch_and_verify_tunnel(instance, reporter):
+    import psutil
+
+    port = instance.remote_port
+    paths = _paths(instance)
+    reporter.step(f"启动 SSH 反向隧道（远端 127.0.0.1:{port} -> 本地 Clash {instance.proxy_port}）")
     cfg.LOG_DIR.mkdir(parents=True, exist_ok=True)
     cfg.TUNNEL_DIR.mkdir(parents=True, exist_ok=True)
     args = [require_tools()["ssh"], "-N", "-T", "-i", str(instance.identity_path),
             "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
             "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
             "-o", "StrictHostKeyChecking=accept-new", "-E", str(paths["log"]),
-            "-R", f"127.0.0.1:{port}:127.0.0.1:{port}", "-p", str(instance.port), instance.target]
+            "-R", f"127.0.0.1:{port}:127.0.0.1:{int(instance.proxy_port)}", "-p", str(instance.port), instance.target]
     try:
         process = _launch(args, paths)
     except OSError as error:
@@ -510,6 +591,7 @@ def start_reverse_tunnel(instance, reporter):
             probe = test_remote_proxy(instance, timeout=min(20, remaining))
             last_probe = probe
             if probe.state is ProxyState.HEALTHY:
+                reporter.check_cancel()
                 if process.poll() is not None:
                     raise Failure(f"远程代理探测期间 SSH 隧道进程已退出。详情：{_details(paths)}")
                 ready = True
@@ -599,17 +681,21 @@ def _managed_process(pid_file, instance=None):
             return None
         if fields["-p"] != [str(ssh_port)]:
             return None
-        forward = re.fullmatch(r"127\.0\.0\.1:([1-9]\d{0,4}):127\.0\.0\.1:\1", fields["-R"][0])
-        if not forward or int(forward[1]) > 65535:
+        forward = re.fullmatch(r"127\.0\.0\.1:([1-9]\d{0,4}):127\.0\.0\.1:([1-9]\d{0,4})", fields["-R"][0])
+        if not forward:
             return None
-        proxy_port = int(forward[1])
+        remote_port, proxy_port = map(int, forward.groups())
+        if max(remote_port, proxy_port) > 65535:
+            return None
         if instance and (user != instance.user or not instance.same_address(host, ssh_port)
-                         or proxy_port != instance.proxy_port):
+                         or proxy_port != int(instance.proxy_port) or remote_port != instance.remote_port):
             return None
         if safe.startswith("v2."):
-            endpoint = _endpoint_tag(user, host, ssh_port, proxy_port)
+            endpoint = _endpoint_tag(user, host, ssh_port, proxy_port, remote_port)
             if not safe.endswith(f".{endpoint}-{ssh_port}"):
                 raise Failure("隧道 PID 记录与进程的连接信息不符。")
+        elif remote_port != proxy_port:
+            return None
         return process
     except (psutil.NoSuchProcess, psutil.ZombieProcess):
         return None
