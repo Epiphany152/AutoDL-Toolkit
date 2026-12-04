@@ -23,7 +23,8 @@
   --border: #dae3df;
   --border-strong: #b8c8c1;
   --field-border: #b8c8c1;
-  --focus: #57a78e;
+  --focus: #267456;
+  --focus-on-dark: var(--brand-bright);
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
@@ -69,4 +70,8 @@
 
   color: var(--text-primary);
   font: 15px/1.5 var(--font-sans);
+}
+
+@media (forced-colors: active) {
+  :root { --focus: Highlight; --focus-on-dark: Highlight; }
 }

@@ -23,10 +23,10 @@ async function api(path, body) {
   if (!res.ok) throw Error(typeof data.detail === "string" ? data.detail : t("输入有误，请检查数量、间隔、价格和调度时间。"));
   return data;
 }
-function feedback(text, error=false) {
-  lastFeedback = {text, error};
+function feedback(text, tone="success") {
+  lastFeedback = {text, tone};
   el("feedback").textContent = t(text);
-  el("feedback").classList.toggle("error", error);
+  el("feedback").dataset.tone = tone;
 }
 function setText(id, text) {
   const node = el(id);
@@ -46,7 +46,7 @@ function action(id, callback, busyId=id) {
       if (state) render(state);
       await operation;
     }
-    catch (error) { feedback(t(error.message), true); }
+    catch (error) { feedback(t(error.message), "error"); }
     finally {
       pending = false;
       button.disabled = false;
@@ -168,6 +168,13 @@ async function loadRegions() {
   selectRegion(previous);
 }
 function showModels(names, selected=[]) {
+  if (!names.length) {
+    const hint = document.createElement("span");
+    hint.dataset.i18n = "当前账号暂无可选显卡型号。";
+    hint.textContent = t(hint.dataset.i18n);
+    el("models").replaceChildren(hint);
+    return;
+  }
   el("models").replaceChildren(...names.map(name => {
     const label = document.createElement("label");
     const check = document.createElement("input");
@@ -202,7 +209,7 @@ function scheduleImages() {
   select("image", [], t("正在读取镜像"));
   imageTimer = setTimeout(() => {
     imageTimer = null;
-    images().catch(e => feedback(t(e.message),true));
+    images().catch(e => feedback(t(e.message), "error"));
   }, 250);
 }
 el("gpu").onchange = scheduleImages;
@@ -213,9 +220,9 @@ el("mode").onchange = async () => {
   try {
     if (el("mode").value === "clone" && account) await loadSources();
     if (el("mode").value === "create") await Promise.all([images(), account && loadRegions()]);
-  } catch (error) { feedback(t(error.message), true); }
+  } catch (error) { feedback(t(error.message), "error"); }
 };
-action("login", async () => { cancelImageRefresh(); await api("login", {}); feedback(t("在专用窗口登录后，点击「读取选项」。")); });
+action("login", async () => { cancelImageRefresh(); await api("login", {}); feedback(t("在专用窗口登录后，点击「读取选项」。"), "info"); });
 action("load", async () => {
   cancelImageRefresh();
   const result = await api("options");
@@ -231,7 +238,8 @@ action("load", async () => {
   select("image", [], t("请先选择显卡"));
   if (el("mode").value === "clone") await loadSources();
   else await loadRegions();
-  feedback(t("已读取当前账号的显卡型号。"));
+  if (result.gpus.length) feedback(t("已读取当前账号的显卡型号。"));
+  else feedback(t("未找到型号，可稍后重新读取选项。"), "info");
 });
 function config() {
   const gpu = selectedModels();
@@ -247,7 +255,7 @@ function config() {
 }
 action("preview", async () => {
   const {match} = await api("preview", config());
-  if (!match) return feedback(t("当前没有符合条件的主机。"));
+  if (!match) return feedback(t("当前没有符合条件的主机。"), "info");
   if (el("mode").value === "create" && el("region").value) {
     return feedback(t("匹配到 {gpu}，主机 {machine}，地区 {region}，整机报价 ¥{price}/小时。", match));
   }
@@ -315,7 +323,7 @@ function render(data) {
     if (el("mode").value === "clone") {
       sourcesAccount = cfg.account;
       showSources(cfg.source_instance_uuid);
-      loadSources(cfg.account).catch(error => feedback(t(error.message), true));
+      loadSources(cfg.account).catch(error => feedback(t(error.message), "error"));
     } else if (el("image").value !== cfg.image) {
       select("image", [{id:cfg.image,label:cfg.image}], "", cfg.image);
     }
@@ -410,7 +418,7 @@ i18n.ready.then(refresh);
 window.addEventListener("languagechange", () => {
   if (state) render(state);
   else if (!serviceOnline && el("connection").parentElement.dataset.mode === "offline") renderConnection();
-  if (lastFeedback) feedback(lastFeedback.text, lastFeedback.error);
+  if (lastFeedback) feedback(lastFeedback.text, lastFeedback.tone);
   for (const option of el("image").options) option.textContent = t(option.textContent);
   showSources();
 });

@@ -315,7 +315,11 @@ function syncInstances() {
 
 SSH.loadInstances = async (manual = false) => {
   const request = ++listRequest;
-  if (manual) $("refresh").classList.add("is-loading");
+  const refresh = $("refresh");
+  if (manual) {
+    refresh.setAttribute("aria-busy", "true");
+    $("refreshLabel").textContent = "刷新中";
+  }
   try {
     const data = await SSH.api("/api/ssh/instances");
     if (request !== listRequest) return;
@@ -332,7 +336,10 @@ SSH.loadInstances = async (manual = false) => {
     }
   }
   finally {
-    if (request === listRequest) $("refresh").classList.remove("is-loading");
+    if (request === listRequest && refresh.hasAttribute("aria-busy")) {
+      refresh.removeAttribute("aria-busy");
+      $("refreshLabel").textContent = "刷新";
+    }
   }
 };
 
@@ -396,25 +403,27 @@ function closeKeyPrompt() {
 async function updateKeys(action = "", name) {
   if (loadingKeys) return;
   loadingKeys = true;
-  const status = $("keyFeedback");
   $("keyControls").disabled = true;
   closeKeyPrompt();
+  SSH.feedback("keyFeedback", action ? "正在更新本地密钥…" : "正在读取本地密钥…");
   try {
     const body = action ? (name ? {name} : {}) : undefined;
     const data = await SSH.api("/api/ssh/keys" + (action ? "/" + action : ""), body);
     renderKeys(data);
     if (action === "generate") $("keyName").value = "";
-    status.textContent = action === "generate" ? `已生成 ${data.selected} 并设为默认。` :
+    SSH.feedback("keyFeedback", action === "generate" ? `已生成 ${data.selected} 并设为默认。` :
       action === "delete" ? "已移入 Windows 回收站，可在那里还原。" :
-      action === "select" ? "默认密钥已更新。" : "新实例使用默认密钥。已有实例在原密钥失效时尝试使用它。";
+      action === "select" ? "默认密钥已更新。" : "新实例使用默认密钥。已有实例在原密钥失效时尝试使用它。");
     if (action) await loadMeta();
   } catch (error) {
     for (const radio of $("sshKeySelect").querySelectorAll("input")) radio.checked = radio.value === savedKeyName;
-    status.textContent = error.message;
+    SSH.feedback("keyFeedback", `${action ? "密钥操作失败" : "读取密钥失败"}：${error.message}`, true);
   } finally {
     loadingKeys = false;
     $("keyControls").disabled = false;
-    if (action === "select") $("keyPicker").focus({preventScroll: true});
+    if (action === "select" && $("environmentPanel").matches(":popover-open") && document.activeElement === document.body) {
+      $("keyPicker").focus({preventScroll: true});
+    }
   }
 }
 $("sshKeySelect").addEventListener("change", event => {
@@ -434,7 +443,10 @@ $("sshKeySelect").addEventListener("click", event => {
   $("keyDeletePrompt").hidden = false;
   $("cancelKeyDelete").focus();
 });
-$("cancelKeyDelete").addEventListener("click", closeKeyPrompt);
+$("cancelKeyDelete").addEventListener("click", () => {
+  closeKeyPrompt();
+  $("keyPicker").focus({preventScroll: true});
+});
 $("confirmKeyDelete").addEventListener("click", () => { if (keyToDelete) updateKeys("delete", keyToDelete); });
 $("keyForm").addEventListener("submit", event => {
   event.preventDefault();
@@ -661,14 +673,24 @@ $("deleteDialog").addEventListener("close", async () => {
   await SSH.loadInstances();
 });
 
+let logRequest = 0;
 $("openLog").addEventListener("click", async () => {
+  const dialog = $("logDialog"), content = $("logContent");
+  const request = ++logRequest;
+  content.textContent = "";
+  content.hidden = true;
+  SSH.feedback("logPath", "正在读取本次启动日志…");
+  dialog.showModal();
   try {
     const data = await SSH.api("/api/ssh/log");
-    $("logPath").textContent = data.path;
-    $("logContent").textContent = data.content || "本次启动的日志还没有内容。";
-    $("logDialog").showModal();
-    $("logContent").scrollTop = $("logContent").scrollHeight;
-  } catch (error) { SSH.feedback("listFeedback", error.message, true); }
+    if (request !== logRequest || !dialog.open) return;
+    SSH.feedback("logPath", data.path);
+    content.textContent = data.content || "本次启动的日志还没有内容。";
+    content.hidden = false;
+    content.scrollTop = content.scrollHeight;
+  } catch (error) {
+    if (request === logRequest && dialog.open) SSH.feedback("logPath", `读取日志失败：${error.message}`, true);
+  }
 });
 $("closeLog").addEventListener("click", () => $("logDialog").close());
 $("refresh").addEventListener("click", () => SSH.loadInstances(true));

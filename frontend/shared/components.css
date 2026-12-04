@@ -18,7 +18,7 @@ button:hover:enabled { background: var(--brand-soft); border-color: #85ab9b; }
 button:active:enabled { transform: translateY(1px); }
 button:disabled { opacity: .55; }
 button.is-loading { cursor: progress; }
-:where(button, input, select, a):focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+:where(button, input, select, a):focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 :where(input, select) { min-width: 0; color: var(--text-primary); }
 input:not([type="checkbox"]):not([type="radio"]), select {
   display: block;
@@ -34,7 +34,7 @@ input:not([type="checkbox"]):not([type="radio"]), select {
 }
 input:not([type="checkbox"]):not([type="radio"]):hover:enabled, select:hover:enabled { border-color: var(--border-strong); }
 input:not([type="checkbox"]):not([type="radio"]):focus, select:focus { border-color: var(--brand); }
-input::placeholder { color: #657770; }
+input::placeholder { color: var(--text-secondary); }
 input:disabled, select:disabled { color: #576861; background-color: #f2f5f3; }
 input[type="checkbox"], input[type="radio"] { accent-color: var(--brand); flex: none; }
 input[type="checkbox"] { margin: 0; }
@@ -68,7 +68,7 @@ label > :is(select, input:not([type="checkbox"]):not([type="radio"])) { margin-t
 dialog {
   max-width: calc(100vw - 32px);
   color: var(--text-primary);
-  border-color: var(--border);
+  border: 1px solid var(--border);
   border-radius: var(--radius-card);
   background: var(--surface-card);
   box-shadow: var(--shadow-floating);

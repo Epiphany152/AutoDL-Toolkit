@@ -4,6 +4,7 @@
 .workspace-heading p::before { content: ""; width: 20px; height: 2px; background: #43836b; }
 .layout { display: grid; grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr) minmax(0, 1fr); gap: clamp(14px, 1.45vw, 24px); align-items: start; }
 .configuration { display: contents; }
+.layout .title { min-height: 46px; }
 label, #gpu legend { font-size: 14px; font-weight: 600; }
 #gpu legend { display: block; }
 .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: end; gap: 12px; }
@@ -14,8 +15,13 @@ label, #gpu legend { font-size: 14px; font-weight: 600; }
 #models { display: flex; flex-wrap: wrap; gap: 6px; align-content: start; max-height: 154px; overflow: auto; padding: 8px; border: 1px solid var(--field-border); border-radius: var(--radius-control); background: #f6f9f6; }
 #models > span { color: var(--text-secondary); padding: 2px; font-size: 14px; }
 #models label, .check { display: flex; align-items: center; gap: 7px; cursor: pointer; }
-#models label { margin: 0; padding: 4px 8px; border: 1px solid var(--border); border-radius: 5px; background: white; font-size: 13px; font-weight: 500; overflow-wrap: anywhere; }
+#models label { min-height: 32px; margin: 0; padding: 4px 8px; border: 1px solid var(--border); border-radius: 5px; background: white; font-size: 13px; font-weight: 500; overflow-wrap: anywhere; }
 #models label:has(:checked) { color: #104d3b; border-color: #87b99f; background: #e3f3e9; }
+#models label:has(:enabled):hover { border-color: var(--brand); }
+#models label:has(:focus-visible) { outline: 2px solid var(--focus); outline-offset: 1px; }
+#models input:focus-visible { outline: none; }
+#models label:has(:disabled) { cursor: default; }
+#models label:has(:disabled:not(:checked)) { color: var(--text-secondary); background: var(--surface-subtle); }
 #cloneFields { margin-bottom: 14px; }
 .check { margin-bottom: 5px; }
 .source-info { display: block; color: var(--text-secondary); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; margin: -4px 0 10px; }
@@ -24,11 +30,14 @@ label, #gpu legend { font-size: 14px; font-weight: 600; }
 #save { margin: 0 0 12px; font-size: 13px; }
 .payment-note { margin-top: 10px; }
 #feedback { margin-top: 12px; padding: 9px 12px; background: var(--success-soft); border-radius: 6px; color: #235c46; font-size: 14px; white-space: pre-line; overflow-wrap: anywhere; }
-#feedback.error { background: var(--danger-soft); color: var(--danger); }
+#feedback[data-tone="info"] { background: var(--surface-subtle); color: var(--text-secondary); }
+#feedback[data-tone="error"] { background: var(--danger-soft); color: var(--danger); }
 #feedback:empty { display: none; }
 #reviewDialog { width: min(28rem, calc(100vw - 32px)); padding: 20px; }
 #reviewDialog p { margin-top: 10px; }
-#reviewOrder { font-family: var(--font-mono); overflow-wrap: anywhere; }
+#reviewOrderInfo { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: 10px; margin-top: 14px; padding: 10px 12px; border-radius: var(--radius-control); background: var(--surface-subtle); }
+#reviewOrder { font: 14px/1.5 var(--font-mono); }
+#reviewDialog .controls { justify-content: flex-end; margin-top: 16px; }
 button.is-loading::before {
   content: ""; width: .8em; height: .8em; margin-inline-end: .45em;
   border: 2px solid currentColor; border-inline-end-color: transparent; border-radius: 50%;
@@ -40,9 +49,10 @@ button.is-loading::before {
 
 #phase { display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: 99px; background: #eff2f0; color: #53645e; font-size: 12px; font-weight: 600; }
 #phase::before { content: ""; width: 7px; height: 7px; border-radius: 50%; flex: none; background: currentColor; }
-.status:is([data-phase="checking"], [data-phase="submitting"], [data-phase="success"]) #phase { color: var(--success); background: #e0f3e7; }
-.status:is([data-phase="waiting"], [data-phase="scheduled"], [data-phase="standby"]) #phase { color: #285578; background: #e7f1f8; }
-.status:is([data-phase="review"], [data-phase="paused"]) #phase { color: var(--warning); background: var(--warning-soft); }
+.status[data-phase="success"] #phase { color: var(--success); background: #e0f3e7; }
+.status[data-phase="success"] #phase::before { width: 8px; height: 4px; border: solid currentColor; border-width: 0 0 2px 2px; border-radius: 0; background: none; transform: translateY(-1px) rotate(-45deg); }
+.status:is([data-phase="checking"], [data-phase="submitting"], [data-phase="waiting"], [data-phase="scheduled"], [data-phase="standby"]) #phase { color: #285578; background: #e7f1f8; }
+.status:is([data-phase="review"], [data-phase="paused"], [data-phase="expired"]) #phase { color: var(--warning); background: var(--warning-soft); }
 .clock {
   display: grid;
   grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
@@ -66,6 +76,7 @@ button.is-loading::before {
 
 @media (min-width: 1100px) and (max-height: 850px) {
   .workspace-heading { margin-bottom: 14px; }
+  .layout .title { min-height: 41px; }
   #gpu { margin-bottom: 10px; }
 }
 @media (max-width: 1099px) {

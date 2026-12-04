@@ -68,7 +68,7 @@
               <label><input type="radio" name="shell" value="powershell" checked>PowerShell</label>
               <label><input type="radio" name="shell" value="cmd">CMD</label>
             </fieldset>
-            <button type="button" id="refresh">刷新 <span class="refresh-icon" aria-hidden="true">↻</span></button>
+            <button type="button" id="refresh"><span id="refreshLabel">刷新</span> <span class="refresh-icon" aria-hidden="true">↻</span></button>
           </div>
         </div>
         <ul id="instances" class="instances"></ul>
@@ -258,7 +258,7 @@
       <h2 id="logTitle">本次启动的操作日志</h2>
       <button type="button" id="closeLog">关闭</button>
     </div>
-    <small id="logPath" class="mono"></small>
+    <small id="logPath" class="mono" role="status"></small>
     <pre id="logContent"></pre>
   </dialog>
 </body>

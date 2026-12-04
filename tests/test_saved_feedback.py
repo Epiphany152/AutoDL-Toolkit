@@ -88,6 +88,55 @@ class SavedFeedbackTests(unittest.TestCase):
         page.locator("#copyLog").click()
         self.assertEqual(page.evaluate("window.copied"), "[12:00:01] 结束 「已隐藏」")
 
+    def test_startup_log_opens_while_loading_and_ignores_an_older_response(self):
+        page = self.page
+        pending = []
+        page.route("**/api/ssh/log", lambda route: pending.append(route))
+        opener = page.locator("#openLog")
+        dialog = page.locator("#logDialog")
+        status = dialog.get_by_role("status")
+        with page.expect_request("**/api/ssh/log"):
+            opener.click()
+        expect(status).to_contain_text("正在读取")
+        page.keyboard.press("Escape")
+        expect(opener).to_be_focused()
+        with page.expect_request("**/api/ssh/log"):
+            opener.click()
+        pending[1].fulfill(status=503, json={"detail": "文件暂不可读"})
+        expect(status).to_have_text("读取日志失败：文件暂不可读")
+        with page.expect_event("requestfinished", predicate=lambda request: request.url.endswith("/api/ssh/log")):
+            pending[0].fulfill(json={"path": "old.log", "content": "旧日志"})
+        expect(status).to_have_text("读取日志失败：文件暂不可读")
+        expect(dialog.locator("pre")).to_be_hidden()
+        page.locator("#closeLog").click()
+        with page.expect_request("**/api/ssh/log"):
+            opener.click()
+        pending[2].fulfill(json={"path": "current.log", "content": "最新日志"})
+        expect(dialog.locator("pre")).to_have_text("最新日志")
+        expect(status).to_have_text("current.log")
+
+    def test_key_picker_restores_focus_on_cancel_and_respects_later_navigation(self):
+        page = self.page
+        self.responses["keys"] = (200, {"keys": ["alpha", "beta"], "selected": "alpha"})
+        pending = []
+        page.route("**/api/ssh/keys/select", lambda route: pending.append(route))
+        page.locator("#openEnvironment").click()
+        picker = page.locator("#keyPicker")
+        picker.click()
+        page.get_by_role("button", name="删除本地密钥 beta").click()
+        page.locator("#cancelKeyDelete").press("Enter")
+        expect(picker).to_be_focused()
+        picker.press("Enter")
+        with page.expect_request("**/api/ssh/keys/select"):
+            page.get_by_role("radio", name="beta").check()
+        expect(page.locator("#keyFeedback")).to_contain_text("正在更新")
+        other = page.locator("#metaInfo button").first
+        other.focus()
+        pending[0].fulfill(status=409, json={"detail": "文件不可用"})
+        expect(page.locator("#keyFeedback")).to_have_text("密钥操作失败：文件不可用")
+        expect(other).to_be_focused()
+        expect(picker).to_have_text("alpha")
+
     def test_card_distinguishes_local_process_and_remote_proxy_after_reconnect(self):
         self.row.get_by_role("button", name="连接信息").click()
         details = self.row.locator(".instance-info")

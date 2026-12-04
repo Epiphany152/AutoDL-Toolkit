@@ -27,7 +27,7 @@
 <label class="check"><input id="copyDisk" type="checkbox" checked><span data-i18n>同时复制数据盘</span></label>
 <small><span data-i18n>系统盘自动复制，限定同地区抢卡。数据盘按源盘容量自动扩容，扩容费用计入预算。</span></small>
 </div>
-<fieldset id="gpu"><legend><span data-i18n>候选显卡型号（可多选）</span></legend><div id="models"><span data-i18n>登录后读取型号</span></div></fieldset>
+<fieldset id="gpu"><legend><span data-i18n>候选显卡型号（可多选）</span></legend><div id="models"><span data-i18n>登录后，点击「读取选项」加载显卡型号。</span></div></fieldset>
 <label id="imageField"><span data-i18n>镜像</span><select required id="image"><option value="" data-i18n>请先选择显卡</option></select></label>
 <div class="pair"><label><span data-i18n>同机显卡数量</span><input type="number" id="count" min="1" step="1" value="1" required></label>
 <label><span data-i18n>数据盘可扩容下限（GB）</span><input id="disk" type="number" min="0.001" step="any" data-i18n-placeholder="选填，不限磁盘" placeholder="选填，不限磁盘"></label></div>
@@ -65,11 +65,11 @@
 <div class="controls"><button id="stop" hidden><span data-i18n>停止任务</span></button><button id="resume" hidden><span data-i18n>继续任务</span></button><button id="resolve" hidden><span data-i18n>已核对，结束任务</span></button></div>
 <a href="https://www.autodl.com/console/instance/list" target="_blank" rel="noreferrer"><span data-i18n>前往我的实例 ↗</span></a></section></section>
 </main>
-<dialog id="reviewDialog" aria-labelledby="reviewTitle" aria-describedby="reviewPrompt reviewOrder">
+<dialog id="reviewDialog" aria-labelledby="reviewTitle" aria-describedby="reviewPrompt reviewOrderInfo">
 <form method="dialog">
 <h2 id="reviewTitle" data-i18n>已核对，结束任务</h2>
 <p id="reviewPrompt" data-i18n>已在「我的实例」核对本次订单，结束本地任务？已提交的订单仍可能生效。</p>
-<p id="reviewOrder"></p>
+<dl id="reviewOrderInfo"><dt data-i18n>订单标记</dt><dd id="reviewOrder"></dd></dl>
 <div class="controls"><button value="cancel" autofocus data-i18n>取消</button><button type="button" id="confirmReview" class="primary" data-i18n>结束本地任务</button></div>
 </form></dialog>
 </body></html>

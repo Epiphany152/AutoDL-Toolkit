@@ -54,6 +54,25 @@ class GrabActionTests(unittest.TestCase):
             return route.abort()
         return route.fulfill(path=path)
 
+    def test_empty_model_list_can_be_translated_and_reloaded(self):
+        page = self.page
+        self.task.update(phase="idle")
+        page.evaluate("poll()")
+        options = {"account": "fixture", "gpus": []}
+        page.route("**/api/options", lambda route: route.fulfill(json=options))
+        page.route("**/api/regions?*", lambda route: route.fulfill(json=[]))
+        page.locator("#load").click()
+        expect(page.locator("#models")).to_have_text("当前账号暂无可选显卡型号。")
+        page.locator("#language").select_option("en")
+        expect(page.locator("#models")).to_have_text("No GPU models are available for this account.")
+        expect(page.locator("#feedback")).to_contain_text("No models found")
+        expect(page.locator("#feedback")).to_have_attribute("data-tone", "info")
+        options["gpus"] = ["GPU A", "GPU B"]
+        page.locator("#load").click()
+        expect(page.locator("#models input")).to_have_count(2)
+        expect(page.locator("#models > span")).to_have_count(0)
+        expect(page.locator("#feedback")).to_have_text("GPU models loaded for the current account.")
+
     def test_cancel_escape_and_task_replacement_never_resolve_an_order(self):
         self.button.click()
         expect(self.dialog).to_be_visible()
@@ -81,9 +100,11 @@ class GrabActionTests(unittest.TestCase):
         expect(self.button).to_be_disabled()
         self.page.locator("#confirmReview").dispatch_event("click")
         self.assertEqual([(p, b) for p, b, _ in self.posts], [("/api/resolve", {"name": "order-A"})])
-        self.page.route("**/api/task", lambda route: None)  # Hold the next status poll.
+        pending_reads = []
+        self.page.route("**/api/task", lambda route: pending_reads.append(route))
         self.posts[-1][2].fulfill(status=409, json={"detail": "fixture error"})
         expect(self.page.locator("#feedback")).to_have_text("fixture error")
+        expect(self.page.locator("#feedback")).to_have_attribute("data-tone", "error")
         expect(self.button).to_be_enabled()
         self.assertIsNone(self.button.get_attribute("aria-busy"))
 
@@ -96,3 +117,6 @@ class GrabActionTests(unittest.TestCase):
         expect(self.button).to_be_hidden()
         self.assertEqual(len(self.posts), 2)
         self.assertEqual(self.dialogs, [])
+        self.page.unroute("**/api/task")
+        for route in pending_reads:
+            route.fulfill(json=self.task)

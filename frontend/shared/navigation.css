@@ -41,6 +41,7 @@
 #login:hover:enabled, .dark-button:hover:enabled { background: #31594e; }
 #language { width: auto; min-height: 34px; padding: 5px 8px; color: var(--text-primary); background-color: #f7faf7; }
 .topbar > .hub-nav { grid-column: 2; justify-self: center; }
+.topbar .hub-nav, .toolbar > :is(button, select) { --focus: var(--focus-on-dark); }
 .hub-nav {
   display: flex;
   align-items: center;
@@ -84,6 +85,10 @@
   box-shadow: 0 1px 3px rgb(0 0 0 / 18%), inset 0 1px 0 rgb(255 255 255 / 35%);
 }
 .hub-nav-label { position: relative; z-index: 1; }
+
+@media (forced-colors: active) {
+  .hub-nav-link[aria-current="page"] .hub-nav-label { text-decoration: underline 2px; text-underline-offset: .25em; }
+}
 
 @media (min-width: 1100px) and (max-height: 850px) {
   .topbar { min-height: 52px; padding-block: 8px; }
