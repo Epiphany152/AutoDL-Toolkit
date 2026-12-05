@@ -192,6 +192,38 @@ class ApiTests(TempPaths):
         self.assertEqual(self.request("POST", path, move, PANEL)[0], 200)
         self.assertEqual(names(), ["D", "A2", "B", "C"])
 
+    def test_group_operations_preserve_instances_and_reject_stale_targets(self):
+        a, b = self.seed("A", "a.example.com"), self.seed("B", "b.example.com")
+        a_id, b_id = store.instance_id(a), store.instance_id(b)
+        groups = "/api/ssh/groups"
+        assign = "/api/ssh/instances/group"
+        self.assertEqual(self.request("POST", groups, {"name": "毕业设计"})[0], 403)
+        for invalid in ("   ", "未分组", "x\ny"):
+            self.assertEqual(self.request("POST", groups, {"name": invalid}, PANEL)[0], 400)
+        status, _, group = self.request("POST", groups, {"name": "  Project  "}, PANEL)
+        self.assertEqual((status, group["name"]), (200, "Project"))
+        self.assertEqual(self.request("POST", groups, {"name": "project"}, PANEL)[0], 409)
+        second = self.request("POST", groups, {"name": "临时"}, PANEL)[2]
+        path = groups + "/" + group["id"]
+        self.assertEqual(self.request("POST", path + "/rename", {"name": "临时"}, PANEL)[0], 409)
+        self.assertEqual(self.request("POST", path + "/rename", {"name": "毕业设计"}, PANEL)[0], 200)
+        for dest in (second["id"], group["id"]):
+            self.assertEqual(self.request("POST", assign, {"instance_id": a_id, "group_id": dest}, PANEL)[0], 200)
+        self.assertEqual(self.request("POST", assign, {"instance_id": b_id}, PANEL)[0], 422)
+        self.assertEqual(self.request("POST", assign, {"instance_id": "0" * 64, "group_id": group["id"]}, PANEL)[0], 409)
+        move = {"instance_id": a_id, "anchor_id": b_id, "placement": "before", "within_group": True}
+        self.assertEqual(self.request("POST", "/api/ssh/instances/move", move, PANEL)[0], 409)
+        listing = self.request("GET", "/api/ssh/instances")[2]
+        self.assertEqual([g["name"] for g in listing["groups"]], ["毕业设计", "临时"])
+        self.assertEqual([(r["terminal_id"], r["group_id"]) for r in listing["instances"]],
+                         [(b_id, None), (a_id, group["id"])])
+        self.assertEqual(self.request("POST", path + "/delete", {}, PANEL)[0], 200)
+        self.assertEqual(self.request("POST", assign, {"instance_id": b_id, "group_id": group["id"]}, PANEL)[0], 409)
+        listing = self.request("GET", "/api/ssh/instances")[2]
+        self.assertEqual(listing["groups"], [second])
+        self.assertEqual([(r["terminal_id"], r["group_id"]) for r in listing["instances"]], [(b_id, None), (a_id, None)])
+        self.assertEqual(self.request("POST", assign, {"instance_id": a_id, "group_id": None}, PANEL)[0], 200)
+
     def test_terminal_uses_clicked_record_even_with_duplicate_addresses_and_another_alias(self):
         second = self.seed("Second", "b.example.com", 2000)
         store._write_instances([replace(second, name="First"), second])
@@ -372,14 +404,25 @@ class ApiTests(TempPaths):
                                     {"mode": "new", "command": "hello", "name": ""}, PANEL)
         self.assertEqual(status, 400)
 
+    def test_damaged_group_file_keeps_connection_cards_available(self):
+        instance = self.seed()
+        groups = config.CONFIG_DIR / "instance-groups.json"
+        groups.write_bytes(b"incomplete")
+        status, _, data = self.request("GET", "/api/ssh/instances")
+        self.assertEqual(status, 200)
+        self.assertEqual([row["terminal_id"] for row in data["instances"]], [store.instance_id(instance)])
+        self.assertIn("无法读取", data["group_error"])
+        self.assertEqual(self.request("POST", "/api/ssh/groups", {"name": "新组"}, PANEL)[0], 500)
+        self.assertEqual(groups.read_bytes(), b"incomplete")
+
     def test_store_failure_returns_500(self):
-        with patch.object(api, "load_instances", side_effect=Failure("配置坏了")):
+        with patch.object(api, "load_grouped_instances", side_effect=Failure("配置坏了")):
             status, _, payload = self.request("GET", "/api/ssh/instances")
         self.assertEqual(status, 500)
         self.assertEqual(payload["detail"], "配置坏了")
 
     def test_oserror_returns_500(self):
-        with patch.object(api, "load_instances", side_effect=OSError("磁盘错误")):
+        with patch.object(api, "load_grouped_instances", side_effect=OSError("磁盘错误")):
             status, _, payload = self.request("GET", "/api/ssh/instances")
         self.assertEqual(status, 500)
         self.assertIn("文件或进程操作失败", payload["detail"])

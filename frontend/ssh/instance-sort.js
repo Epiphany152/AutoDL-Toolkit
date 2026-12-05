@@ -16,7 +16,7 @@ function setupInstanceSorting(list, saveMove, onSettled) {
     drag.lastTime = time;
     if (speed) list.scrollTop += speed * elapsed * .7;
 
-    const pointer = y - bounds.top + list.scrollTop;
+    const pointer = y - row.parentElement.getBoundingClientRect().top;
     const first = rows[0].offsetTop, last = rows.at(-1);
     const top = Math.max(first, Math.min(pointer - grabOffset, last.offsetTop + last.offsetHeight - row.offsetHeight));
     let target = 0;
@@ -53,7 +53,7 @@ function setupInstanceSorting(list, saveMove, onSettled) {
     row.classList.remove("is-dragging");
     rows.forEach(item => item.style.removeProperty("transform"));
     if (target !== start) {
-      list.insertBefore(row, placement === "before" ? anchor : anchor.nextElementSibling);
+      row.parentElement.insertBefore(row, placement === "before" ? anchor : anchor.nextElementSibling);
       if (restoreFocus) handle.focus({preventScroll: true});
     }
     const pending = [];
@@ -74,9 +74,9 @@ function setupInstanceSorting(list, saveMove, onSettled) {
   list.addEventListener("pointerdown", event => {
     const handle = event.target.closest(".sort-grip");
     if (!handle || event.button !== 0 || !event.isPrimary || drag || settling) return;
-    const rows = Array.from(list.children), row = handle.closest("li"), start = rows.indexOf(row);
+    const row = handle.closest("li"), rows = Array.from(row.parentElement.children), start = rows.indexOf(row);
     drag = {row, rows, start, target: start, id: event.pointerId, startY: event.clientY, y: event.clientY,
-      grabOffset: event.clientY - row.getBoundingClientRect().top, gap: parseFloat(getComputedStyle(list).rowGap),
+      grabOffset: event.clientY - row.getBoundingClientRect().top, gap: parseFloat(getComputedStyle(row.parentElement).rowGap),
       frame: 0, lastTime: performance.now()};
     list.setPointerCapture(event.pointerId);
   });
@@ -116,7 +116,7 @@ function setupInstanceSorting(list, saveMove, onSettled) {
     if (!event.target.matches(".sort-grip") || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
     event.preventDefault();
     if (drag || settling) return;
-    const rows = Array.from(list.children), row = event.target.closest("li"), start = rows.indexOf(row);
+    const row = event.target.closest("li"), rows = Array.from(row.parentElement.children), start = rows.indexOf(row);
     const target = start + (event.key === "ArrowUp" ? -1 : 1);
     if (rows[target]) {
       settle(row, rows, start, target);

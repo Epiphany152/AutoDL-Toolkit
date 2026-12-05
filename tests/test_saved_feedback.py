@@ -155,6 +155,47 @@ class SavedFeedbackTests(unittest.TestCase):
         expect(remote_address).to_have_text("127.0.0.1:17897")
         expect(local_address).to_have_text("127.0.0.1:7897")
 
+    def test_group_editor_focus_collapsing_and_group_scoped_sort(self):
+        page = self.page
+        data = self.responses["instances"][1]
+        group = {"id": "1" * 32, "name": "项目"}
+        first = data["instances"][0]
+        second = dict(first, terminal_id="b" * 64, name="第二台", group_id=group["id"])
+        third = dict(first, terminal_id="c" * 64, name="第三台")
+        first["group_id"] = group["id"]
+        data.update(groups=[group], instances=[first, second, third])
+        page.evaluate("SSH.loadInstances()")
+        section = page.locator(".instance-group").first
+        header = section.locator(".group-toggle")
+        expect(header).to_contain_text("项目2")
+        header.click()
+        page.reload()
+        expect(header).to_have_attribute("aria-expanded", "false")
+        header.click()
+        expect(section.locator("li")).to_have_count(2)
+        requests = []
+
+        def reorder(route):
+            requests.append(route.request.post_data_json)
+            data["instances"] = [second, first, third]
+            route.fulfill(json={"order": [i["terminal_id"] for i in data["instances"]]})
+
+        page.route("**/api/ssh/instances/move", reorder)
+        grip = section.locator(".sort-grip").last
+        grip.press("ArrowUp")
+        expect(section.locator(".instance-head strong").first).to_have_text("第二台")
+        self.assertEqual(requests, [{"instance_id": second["terminal_id"], "anchor_id": first["terminal_id"],
+                                    "placement": "before", "within_group": True}])
+        row = section.locator("li").first
+        row.get_by_role("button", name="移动分组").click()
+        page.locator("#groupChoice").select_option("")
+        self.responses["instances/group"] = (409, {"detail": "目标分组已删除，请刷新后重试。"})
+        page.locator("#groupSubmit").click()
+        expect(page.locator("#groupError")).to_contain_text("目标分组已删除")
+        page.locator("#groupCancel").click()
+        expect(row.get_by_role("button", name="移动分组")).to_be_focused()
+        expect(page.locator(".instance-group").last.locator(".sort-grip")).to_be_hidden()
+
     def test_stop_warning_expires_but_action_failure_remains_until_dismissed(self):
         self.responses["tunnel/stop"] = (200, {"stopped": False, "messages": [
             {"level": "warn", "text": "没有找到管理器为该实例启动、且仍在运行的隧道进程。"}]})

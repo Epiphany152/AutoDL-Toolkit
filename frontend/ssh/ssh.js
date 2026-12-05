@@ -1,6 +1,6 @@
 "use strict";
 // SSH 连接管理：实例列表、初始化表单、删除与日志对话框。任务进度与网页交互见 ssh-job.js。
-const SSH = window.SSH = {meta: null, instances: [], orphans: [], busy: false};
+const SSH = window.SSH = {meta: null, instances: [], groups: [], groupError: "", orphans: [], busy: false};
 SSH.$ = id => document.getElementById(id);
 const $ = SSH.$;
 
@@ -139,10 +139,11 @@ let lastListSignature = "";
 let listRequest = 0;
 let lastListError = "";
 let infoScrollFrame = 0;
+const instanceGroups = setupInstanceGroups();
 const instanceSort = setupInstanceSorting($("instances"), async (row, anchor, placement) => {
   try {
     const {order} = await SSH.api("/api/ssh/instances/move", {
-      instance_id: row.dataset.terminalId, anchor_id: anchor.dataset.terminalId, placement
+      instance_id: row.dataset.terminalId, anchor_id: anchor.dataset.terminalId, placement, within_group: true
     });
     const ranks = new Map(order.map((id, index) => [id, index]));
     SSH.instances.sort((a, b) => (ranks.get(a.terminal_id) ?? -1) - (ranks.get(b.terminal_id) ?? -1));
@@ -216,13 +217,15 @@ function renderInstances() {
   const scrollTop = list.scrollTop;
   const active = document.activeElement;
   const focusedRow = list.contains(active) ? active.closest("li") : null;
+  const groupFocus = list.contains(active) ? active.closest(".instance-group")?.dataset.groupId : undefined;
   const buttonIndex = focusedRow ? Array.from(focusedRow.querySelectorAll("button")).indexOf(active) : -1;
   const fragment = document.createDocumentFragment();
-  list.hidden = SSH.instances.length === 0;
+  const groups = instanceGroups.build(fragment);
   $("empty").hidden = SSH.instances.length > 0;
   $("instanceCount").textContent = String(SSH.instances.length);
   $("instanceCount").setAttribute("aria-label", `实例数量 ${SSH.instances.length}`);
   for (const item of SSH.instances) {
+    const group = groups.get(item.group_id || "") || groups.get("");
     const row = element("li", "instance");
     row.dataset.terminalId = item.terminal_id;
     const head = element("div", "instance-head");
@@ -231,7 +234,7 @@ function renderInstances() {
     head.append(element("strong", "", item.name || item.host), address);
     const grip = element("button", "sort-grip");
     grip.type = "button";
-    grip.hidden = SSH.instances.length < 2;
+    grip.hidden = group.count < 2 || Boolean(SSH.groupError);
     grip.title = "拖动排序，也可按 ↑ 或 ↓ 移动";
     grip.setAttribute("aria-label", `调整 ${item.name || item.host} 的顺序，上下方向键移动`);
     head.append(grip);
@@ -243,6 +246,11 @@ function renderInstances() {
     status.title = "刷新会检查本机 SSH 进程。点击「连接」可检查远端代理是否可用。";
     tags.append(status);
     if (item.alias) tags.append(element("span", "tag alias", `${alias} 指向此实例`));
+    const moveGroup = element("button", "group-move", "移动分组");
+    moveGroup.type = "button";
+    moveGroup.dataset.groupAction = "move";
+    moveGroup.disabled = Boolean(SSH.groupError);
+    tags.append(moveGroup);
     const actions = element("div", "instance-actions");
     actions.append(actionButton("连接", "connect", "primary"), actionButton("终端", "terminal"), actionButton("Codex 认证", "auth"), actionButton("连接信息", "info"),
       actionButton("停止隧道", "stop"), actionButton("删除…", "delete", "quiet-danger"));
@@ -266,13 +274,17 @@ function renderInstances() {
     terminalFeedback.setAttribute("role", "status");
     row.append(head, tags, actions, terminalFeedback, panel);
     renderTerminalStatus(row);
-    fragment.append(row);
+    group.rows.append(row);
   }
   list.replaceChildren(fragment);
   list.scrollTop = scrollTop;
   if (buttonIndex >= 0) {
     const row = list.querySelector(`li[data-terminal-id="${CSS.escape(focusedRow.dataset.terminalId)}"]`);
-    row?.querySelectorAll("button")[buttonIndex]?.focus({preventScroll: true});
+    if (row && !row.parentElement.hidden) row.querySelectorAll("button")[buttonIndex]?.focus({preventScroll: true});
+    else groups.get(row?.closest(".instance-group").dataset.groupId ?? groupFocus)?.toggle.focus({preventScroll: true});
+  } else if (groupFocus !== undefined) {
+    const group = groups.get(groupFocus);
+    (group?.header.querySelector(`[data-group-action="${active.dataset.groupAction}"]`) || $("newGroup")).focus({preventScroll: true});
   }
   SSH.setBusy(SSH.busy);
 }
@@ -304,7 +316,7 @@ function renderOrphans() {
 function syncInstances() {
   if (instanceSort.active) return;
   // 轮询在数据没有变化时不要重建列表，避免丢失展开动画、滚动位置和焦点。
-  const signature = JSON.stringify([SSH.instances, SSH.orphans, SSH.busy, SSH.meta?.alias]);
+  const signature = JSON.stringify([SSH.instances, SSH.groups, SSH.groupError, SSH.orphans, SSH.busy, SSH.meta?.alias]);
   if (signature !== lastListSignature) {
     if (lastListSignature) resizeCard($("savedCard"), renderInstances);
     else renderInstances();
@@ -325,6 +337,12 @@ SSH.loadInstances = async (manual = false) => {
     if (request !== listRequest) return;
     lastListError = "";
     SSH.instances = data.instances || [];
+    SSH.groups = data.groups || [];
+    SSH.groupError = data.group_error || "";
+    const warning = $("groupWarning");
+    warning.hidden = !SSH.groupError;
+    if (SSH.groupError) warning.textContent = "分组暂不可用，仍可连接已保存实例。" + SSH.groupError;
+    $("newGroup").disabled = Boolean(SSH.groupError);
     SSH.orphans = data.orphans || [];
     SSH.setBusy(Boolean(data.busy));
     syncInstances();

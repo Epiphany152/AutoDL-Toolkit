@@ -89,6 +89,104 @@ class ParseTests(unittest.TestCase):
 
 
 class StoreTests(TempPaths):
+    def test_grouping_legacy_records_preserves_fields_and_reads_in_a_fresh_process(self):
+        config.CONFIG_DIR.mkdir(parents=True)
+        path = config.INSTANCES_FILE
+        record = {"Name": "旧实例", "User": "dev", "Host": "GPU.example", "Port": 2322, "ProxyPort": 7897,
+                  "RemoteProxyPort": 17897, "IdentityFileName": "lab", "PublicKey": "fixture-public",
+                  "WorkDir": "/work/project", "DisplayOrder": 7, "UpdatedAt": "2026-01-01", "Custom": {"keep": True}}
+        for old_format in (record, [record], [None, record]):
+            with self.subTest(single=isinstance(old_format, dict)):
+                path.write_text(json.dumps(old_format, ensure_ascii=False), encoding="utf-8-sig")
+                original = path.read_bytes()
+                item, = store.load_instances()
+                self.assertIsNone(item.group_key)
+                self.assertEqual(path.read_bytes(), original)
+                group = store.save_group("项目")
+                self.assertEqual(path.read_bytes(), original)
+                store.set_instance_group(store.instance_id(item), group["id"])
+                env = dict(os.environ, AUTODL_MANAGER_DATA_DIR=str(config.APP_ROOT))
+                output = subprocess.check_output([sys.executable, "-X", "utf8", "-c",
+                    "import json; from sshmgr.store import load_grouped_instances; items, groups = load_grouped_instances(); "
+                    "print(json.dumps([groups.names, groups.members[items[0].group_key]]))"], cwd=ROOT, env=env)
+                self.assertEqual(json.loads(output), [{group["id"]: "项目"}, group["id"]])
+                marked = path.read_bytes()
+                written = json.loads(marked)
+                saved = written[-1]
+                self.assertEqual(written[:-1], old_format[:-1] if isinstance(old_format, list) else [])
+                self.assertRegex(saved.pop("GroupKey"), "^[0-9a-f]{32}$")
+                self.assertEqual(saved, record)
+                store.delete_group(group["id"])
+                self.assertEqual(path.read_bytes(), marked)
+                self.assertEqual(store.load_grouped_instances()[1].members, {})
+
+    def test_group_updates_follow_the_record_across_connection_updates(self):
+        reporter = Reporter()
+        a = store.new_instance("root", "first.example", 2200, "同名")
+        b = store.new_instance("root", "second.example", 2200, "同名")
+        for item in (a, b):
+            store.save_instance(item, reporter)
+        group = store.save_group("实验")["id"]
+        store.set_instance_group(store.instance_id(a), group)
+        store.set_instance_group(store.instance_id(b), group)
+        self.assertTrue(store.move_instance(store.instance_id(a), store.instance_id(b), "before", within_group=True))
+        # 模拟连接任务保存早于移动分组的快照，并更新地址、名称和远程端口。
+        moved = replace(a, name="改名", host="new.example", port=2222)
+        store.save_instance(moved, reporter, replace_id=store.instance_id(a))
+        store.update_saved_remote_port(replace(moved, remote_proxy_port=18888))
+        clone = replace(moved, name="副本", host="clone.example")
+        store.save_instance(clone, reporter)
+        (saved, other, cloned), groups = store.load_grouped_instances()
+        self.assertEqual((groups.members[saved.group_key], saved.display_order, saved.remote_port), (group, 0, 18888))
+        self.assertEqual((groups.members[other.group_key], other.display_order, cloned.group_key), (group, 1, None))
+        store.remove_instance(saved.host, saved.port, record_id=store.instance_id(saved))
+        store.save_instance(replace(saved), reporter)
+        self.assertIsNone(store.load_instances()[-1].group_key)
+        store.set_instance_group(store.instance_id(other), None)
+        _, groups = store.load_grouped_instances()
+        self.assertEqual(groups.names, {group: "实验"})
+        self.assertEqual(groups.members, {})
+
+    def test_failed_or_concurrent_group_writes_preserve_the_last_committed_state(self):
+        from concurrent.futures import ThreadPoolExecutor
+        item = store.new_instance("root", "fixture.example", 2222)
+        store.save_instance(item, Reporter())
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            groups = list(pool.map(store.save_group, ["A", "B", "C", "D"]))
+        store.set_instance_group(store.instance_id(item), groups[0]["id"])
+        before = config.INSTANCES_FILE.read_bytes()
+        group_file = config.CONFIG_DIR / "instance-groups.json"
+        before_groups = group_file.read_bytes()
+        with patch.object(store.os, "replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            store.delete_group(groups[0]["id"])
+        self.assertEqual(config.INSTANCES_FILE.read_bytes(), before)
+        self.assertEqual(group_file.read_bytes(), before_groups)
+        items, catalog = store.load_grouped_instances()
+        self.assertEqual(set(catalog.names), {g["id"] for g in groups})
+        self.assertEqual(catalog.members[items[0].group_key], groups[0]["id"])
+
+    def test_interrupted_first_assignment_can_retry_with_the_same_record_key(self):
+        item = store.new_instance("root", "fixture.example", 2233)
+        store.save_instance(item, Reporter())
+        group = store.save_group("项目")["id"]
+        replace_file = os.replace
+
+        def fail_group_write(source, target):
+            if target.name == "instance-groups.json":
+                raise OSError("disk full")
+            return replace_file(source, target)
+
+        with patch.object(store.os, "replace", side_effect=fail_group_write), self.assertRaises(OSError):
+            store.set_instance_group(store.instance_id(item), group)
+        (marked,), groups = store.load_grouped_instances()
+        self.assertIsNotNone(marked.group_key)
+        self.assertEqual(replace(marked, group_key=None), item)
+        self.assertEqual(groups.members, {})
+        before = config.INSTANCES_FILE.read_bytes()
+        store.set_instance_group(store.instance_id(item), group)
+        self.assertEqual(config.INSTANCES_FILE.read_bytes(), before)
+        self.assertEqual(store.load_grouped_instances()[1].members, {marked.group_key: group})
+
     def test_new_records_with_the_same_label_keep_their_own_account_host_and_port(self):
         reporter = Reporter()
         original = store.new_instance("Lab", "gpu.example", 2201, "训练")

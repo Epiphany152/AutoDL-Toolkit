@@ -14,6 +14,7 @@
   <link rel="stylesheet" href="/assets/shared/transitions.css">
   <script defer src="/assets/shared/transitions.js"></script>
   <script defer src="/assets/ssh/instance-sort.js"></script>
+  <script defer src="/assets/ssh/instance-groups.js"></script>
   <script defer src="/assets/ssh/ssh.js"></script>
   <script defer src="/assets/ssh/ssh-job.js"></script>
 </head>
@@ -68,10 +69,26 @@
               <label><input type="radio" name="shell" value="powershell" checked>PowerShell</label>
               <label><input type="radio" name="shell" value="cmd">CMD</label>
             </fieldset>
+            <button type="button" id="newGroup">新建分组</button>
             <button type="button" id="refresh"><span id="refreshLabel">刷新</span> <span class="refresh-icon" aria-hidden="true">↻</span></button>
           </div>
         </div>
-        <ul id="instances" class="instances"></ul>
+        <p id="groupWarning" class="notice" role="status" hidden></p>
+        <form id="groupEditor" class="group-editor" aria-labelledby="groupEditorTitle" hidden>
+          <h3 id="groupEditorTitle"></h3>
+          <fieldset id="groupFields" aria-labelledby="groupEditorTitle">
+            <label id="groupNameField">分组名称<input id="groupName" type="text" maxlength="60" autocomplete="off"></label>
+            <label id="groupChoiceField"><span id="groupChoiceLabel"></span><select id="groupChoice"></select></label>
+            <p id="groupHint" hidden></p>
+            <div class="group-editor-actions">
+              <button type="submit" id="groupSubmit" class="primary">保存</button>
+              <button type="button" id="groupCancel">取消</button>
+              <button type="button" id="groupDelete" class="quiet-danger" hidden>删除分组</button>
+            </div>
+          </fieldset>
+          <p id="groupError" role="alert" hidden></p>
+        </form>
+        <div id="instances" class="instances"></div>
         <p id="empty" class="empty" hidden>还没有保存的实例。请先在「新实例 / 克隆实例」中填写 SSH 登录指令。</p>
         <div id="listNotice" class="saved-notice" hidden>
           <span class="notice-mark" aria-hidden="true"></span>

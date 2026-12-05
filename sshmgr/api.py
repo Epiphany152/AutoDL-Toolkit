@@ -21,8 +21,10 @@ from .config import SESSION_LOG, Failure, Reporter
 from .jobs import JOBS
 from .proc import tools
 from .sshconfig import points_to, remove_alias_for
-from .store import (AmbiguousInstance, find_instance, in_display_order, instance_id, load_instances, move_instance,
-                    parse_ssh_command, remove_instance, shares_authorization)
+from .store import (AmbiguousInstance, GroupConflict, GroupFileError, InstanceGroups, InvalidGroupName,
+                    delete_group, find_instance, in_display_order,
+                    instance_id, load_grouped_instances, load_instances, move_instance, parse_ssh_command, remove_instance,
+                    save_group, set_instance_group, shares_authorization)
 from .tunnel import list_orphans, stop_orphans, stop_tunnel, tunnel_status
 
 SERVICE = "autodl-toolkit"
@@ -44,6 +46,10 @@ class SshRoute(APIRoute):
                 raise
             except StarletteHTTPException:
                 raise  # 由 FastAPI 正常返回 4xx
+            except InvalidGroupName as error:
+                raise HTTPException(status_code=400, detail=str(error)) from None
+            except GroupConflict as error:
+                raise HTTPException(status_code=409, detail=str(error)) from None
             except Failure as error:
                 raise HTTPException(status_code=500, detail=str(error)) from None
             except OSError as error:
@@ -108,6 +114,15 @@ class AuthRequest(InstanceId):
 class MoveRequest(InstanceId):
     anchor_id: str = Field(pattern=r"^[0-9a-f]{64}$")
     placement: Literal["before", "after"]
+    within_group: bool = False
+
+
+class GroupName(BaseModel):
+    name: str = Field(max_length=60)
+
+
+class GroupAssignment(InstanceId):
+    group_id: str | None = Field(pattern=r"^[0-9a-f]{32}$")
 
 
 class TerminalRequest(InstanceId):
@@ -191,10 +206,12 @@ def delete_key(request: KeySelection):
 
 @router.get("/instances")
 def instances():
+    group_error = ""
     try:
-        items = load_instances()
-    except Failure as error:
-        _fail(500, str(error))
+        items, groups = load_grouped_instances()
+    except GroupFileError as error:
+        items, groups = load_instances(), InstanceGroups({}, {})
+        group_error = str(error)
     rows = []
     for item in in_display_order(items):
         try:
@@ -202,6 +219,7 @@ def instances():
         except OSError:
             alias = False
         rows.append({"terminal_id": instance_id(item),
+                     "group_id": groups.members.get(item.group_key),
                      "name": item.name, "user": item.user, "host": item.host, "port": int(item.port),
                      "proxy_port": int(item.proxy_port), "remote_proxy_port": item.remote_port,
                      "work_dir": item.work_dir,
@@ -212,12 +230,35 @@ def instances():
         orphans = [] if JOBS.busy else list_orphans(items)
     except OSError:
         orphans = []
-    return {"instances": rows, "busy": JOBS.busy, "orphans": orphans}
+    return {"instances": rows, "groups": [{"id": key, "name": name} for key, name in groups.names.items()],
+            "group_error": group_error, "busy": JOBS.busy, "orphans": orphans}
+
+
+@router.post("/groups")
+def create_group(request: GroupName):
+    return save_group(request.name)
+
+
+@router.post("/groups/{group_id}/rename")
+def rename_group(group_id: str, request: GroupName):
+    return save_group(request.name, group_id=group_id)
+
+
+@router.post("/groups/{group_id}/delete")
+def remove_group(group_id: str):
+    delete_group(group_id)
+    return {"ok": True}
+
+
+@router.post("/instances/group")
+def assign_group(request: GroupAssignment):
+    set_instance_group(request.instance_id, request.group_id)
+    return {"ok": True}
 
 
 @router.post("/instances/move")
 def move(request: MoveRequest):
-    order = move_instance(request.instance_id, request.anchor_id, request.placement)
+    order = move_instance(request.instance_id, request.anchor_id, request.placement, within_group=request.within_group)
     if order is None:
         _fail(409, "实例记录已变更，请刷新后重新排序。")
     return {"order": order}

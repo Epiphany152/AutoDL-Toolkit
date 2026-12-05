@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from threading import Lock
+from uuid import uuid4
 
 from . import config as cfg
 from .config import Failure
@@ -18,6 +19,18 @@ _instances_lock = Lock()
 
 class AmbiguousInstance(Failure):
     """旧记录或同一地址的多个账户需要更精确的选择。"""
+
+
+class GroupConflict(Failure):
+    """分组名称已占用，或操作目标已变更。"""
+
+
+class InvalidGroupName(Failure):
+    """分组名称不能用于显示。"""
+
+
+class GroupFileError(Failure):
+    """分组数据暂时不可读，实例记录仍可单独使用。"""
 
 
 @dataclass
@@ -33,6 +46,7 @@ class Instance:
     key_name: str = ""
     public_key: str = ""
     remote_proxy_port: int | None = None
+    group_key: str | None = None
 
     @property
     def remote_port(self):
@@ -76,6 +90,7 @@ class Instance:
                    work_dir=str(record.get("WorkDir") or ""),
                    key_name=str(record.get("IdentityFileName") or ""),
                    public_key=str(record.get("PublicKey") or ""),
+                   group_key=record.get("GroupKey") if isinstance(record.get("GroupKey"), str) else None,
                    updated_at=str(record.get("UpdatedAt") or ""),
                    display_order=record.get("DisplayOrder") if isinstance(record.get("DisplayOrder"), int) else None)
 
@@ -90,6 +105,8 @@ class Instance:
             record["PublicKey"] = self.public_key
         if self.remote_proxy_port is not None:
             record["RemoteProxyPort"] = self.remote_port
+        if self.group_key is not None:
+            record["GroupKey"] = self.group_key
         return record
 
 
@@ -104,20 +121,28 @@ def in_display_order(items):
     return sorted(reversed(items), key=lambda item: (item.display_order is not None, item.display_order or 0))
 
 
-def move_instance(moved_id, anchor_id, placement):
+def move_instance(moved_id, anchor_id, placement, *, within_group=False):
     with _instances_lock:
-        items = load_instances()
+        records = _read_records()
+        entries = _record_items(records)
+        items = [item for _, item in entries]
         ordered = in_display_order(items)
         order = [instance_id(item) for item in ordered]
         if moved_id == anchor_id or order.count(moved_id) != 1 or order.count(anchor_id) != 1:
             return None
+        if within_group:
+            memberships = _read_groups().members
+            source = ordered[order.index(moved_id)]
+            anchor = ordered[order.index(anchor_id)]
+            if memberships.get(source.group_key) != memberships.get(anchor.group_key):
+                return None
         order.remove(moved_id)
         index = order.index(anchor_id) + (1 if placement == "after" else 0)
         order.insert(index, moved_id)
         ranks = {record_id: rank for rank, record_id in enumerate(order)}
-        for item in items:
-            item.display_order = ranks[instance_id(item)]
-        _write_instances(items)
+        for record, item in entries:
+            record["DisplayOrder"] = ranks[instance_id(item)]
+        _write_json(cfg.INSTANCES_FILE, records)
         return order
 
 
@@ -156,7 +181,7 @@ def safe_name(instance):
     return f"{safe}-{instance.port}"
 
 
-def load_instances():
+def _read_records():
     path = cfg.INSTANCES_FILE
     if not path.exists():
         return []
@@ -167,18 +192,124 @@ def load_instances():
         data = json.loads(raw)
         if isinstance(data, dict):
             data = [data]
-        return [Instance.from_record(item) for item in data if isinstance(item, dict)]
+        if not isinstance(data, list):
+            raise ValueError("实例列表无效")
+        return data
     except (TypeError, ValueError) as error:
         raise Failure(f"实例配置文件格式错误：{path}（{error}）") from None
 
 
+def _record_items(records):
+    try:
+        return [(record, Instance.from_record(record)) for record in records if isinstance(record, dict)]
+    except (TypeError, ValueError) as error:
+        raise Failure(f"实例配置文件格式错误：{cfg.INSTANCES_FILE}（{error}）") from None
+
+
+def load_instances():
+    return [item for _, item in _record_items(_read_records())]
+
+
+def _write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    try:
+        temp.write_text(json.dumps(data, indent=4, ensure_ascii=True), encoding="utf-8")
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def _write_instances(items):
-    cfg.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    # ensure_ascii：中文名称写成 \uXXXX 转义，Windows PowerShell 5.1 按任何编码读取都不会乱码。
-    text = json.dumps([item.to_record() for item in items], indent=4, ensure_ascii=True)
-    temp = cfg.INSTANCES_FILE.with_name(cfg.INSTANCES_FILE.name + ".tmp")
-    temp.write_text(text, encoding="utf-8")
-    os.replace(temp, cfg.INSTANCES_FILE)
+    _write_json(cfg.INSTANCES_FILE, [item.to_record() for item in items])
+
+
+@dataclass
+class InstanceGroups:
+    names: dict[str, str]
+    members: dict[str, str]
+
+    def write(self):
+        # 删除后又新建的同名实例有全新的 GroupKey；顺带回收已消失记录的分组标记。
+        live = {r["GroupKey"] for r in _read_records() if isinstance(r, dict) and isinstance(r.get("GroupKey"), str)}
+        members = {key: group for key, group in self.members.items() if key in live}
+        _write_json(cfg.CONFIG_DIR / "instance-groups.json", {"Groups": self.names, "Members": members})
+
+
+def _read_groups():
+    path = cfg.CONFIG_DIR / "instance-groups.json"
+    if not path.exists():
+        return InstanceGroups({}, {})
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        names, members = data["Groups"], data["Members"]
+        if not isinstance(names, dict) or not isinstance(members, dict):
+            raise ValueError("分组目录无效")
+        if not all(isinstance(name, str) for name in names.values()) or any(group not in names for group in members.values()):
+            raise ValueError("分组名称或归属无效")
+        return InstanceGroups(names, members)
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        raise GroupFileError(f"无法读取实例分组文件：{path}（{error}）") from None
+
+
+def load_grouped_instances():
+    with _instances_lock:
+        return load_instances(), _read_groups()
+
+
+def save_group(name, *, group_id=None):
+    name = name.strip()
+    if not name or len(name) > 60 or not name.isprintable() or name == "未分组":
+        raise InvalidGroupName("分组名称须为 1–60 个可显示字符，且不能使用「未分组」。")
+    with _instances_lock:
+        catalog = _read_groups()
+        if group_id is not None and group_id not in catalog.names:
+            raise GroupConflict("该分组已删除，请刷新后重试。")
+        if any(key != group_id and value.casefold() == name.casefold() for key, value in catalog.names.items()):
+            raise GroupConflict("分组名称已存在，请使用其他名称。")
+        group_id = group_id or uuid4().hex
+        catalog.names[group_id] = name
+        catalog.write()
+    return {"id": group_id, "name": name}
+
+
+def delete_group(group_id):
+    with _instances_lock:
+        catalog = _read_groups()
+        if group_id not in catalog.names:
+            raise GroupConflict("该分组已删除，请刷新后重试。")
+        del catalog.names[group_id]
+        catalog.members = {key: group for key, group in catalog.members.items() if group != group_id}
+        catalog.write()
+
+
+def set_instance_group(record_id, group_id):
+    with _instances_lock:
+        catalog = _read_groups()
+        if group_id is not None and group_id not in catalog.names:
+            raise GroupConflict("目标分组已删除，请刷新后重试。")
+        records = _read_records()
+        entries = _record_items(records)
+        matches = [record for record, item in entries if instance_id(item) == record_id]
+        if len(matches) != 1:
+            raise GroupConflict("实例记录已变更或不唯一，请刷新后重试。")
+        record = matches[0]
+        key = record.get("GroupKey")
+        if key is not None and not isinstance(key, str):
+            raise GroupConflict("该实例的分组标识无效，无法移动。")
+        if key and sum(item.group_key == key for _, item in entries) != 1:
+            raise GroupConflict("多条记录共用同一个分组标识，无法单独移动。")
+        if catalog.members.get(key) == group_id:
+            return
+        if not key:
+            # 先持久化身份，最后一次原子替换才发布归属。中断后仍在原组，重试沿用同一身份。
+            key = record["GroupKey"] = uuid4().hex
+            _write_json(cfg.INSTANCES_FILE, records)
+        if group_id is None:
+            del catalog.members[key]
+        else:
+            catalog.members[key] = group_id
+        catalog.write()
 
 
 def previous_record(items, instance):
@@ -200,7 +331,9 @@ def shares_authorization(instance, public):
 def save_instance(instance, reporter, *, replace_id=None):
     """同一账户和地址可更新名称。跨地址迁移须指定已确认的原记录。"""
     with _instances_lock:
-        items = load_instances()
+        records = _read_records()
+        entries = _record_items(records)
+        items = [item for _, item in entries]
         if replace_id is None:
             previous = previous_record(items, instance)
         else:
@@ -213,22 +346,30 @@ def save_instance(instance, reporter, *, replace_id=None):
                 raise Failure("迁移的目标已有实例记录，请刷新后重试。")
         if previous is not None:
             instance.display_order = previous.display_order
-            items[items.index(previous)] = instance
+            instance.group_key = previous.group_key
+            record = entries[items.index(previous)][0]
+            for key in previous.to_record():
+                record.pop(key, None)
+            record.update(instance.to_record())
         else:
-            items.append(instance)
-        _write_instances(items)
+            instance.group_key = None
+            records.append(instance.to_record())
+        _write_json(cfg.INSTANCES_FILE, records)
     reporter.log_only(f"Saved instance: {instance.name} {instance.target}:{instance.port}")
 
 
 def update_saved_remote_port(instance):
     """先记下已验证的新转发；初始化的其他步骤仍可能失败。"""
     with _instances_lock:
-        items = load_instances()
-        for saved in items:
+        records = _read_records()
+        for record, saved in _record_items(records):
             if (saved.name.casefold() == instance.name.casefold() and saved.user == instance.user
                     and saved.same_address(instance.host, instance.port) and saved.proxy_port == instance.proxy_port):
-                saved.remote_proxy_port = instance.remote_proxy_port
-                _write_instances(items)
+                if instance.remote_proxy_port is None:
+                    record.pop("RemoteProxyPort", None)
+                else:
+                    record["RemoteProxyPort"] = instance.remote_port
+                _write_json(cfg.INSTANCES_FILE, records)
                 return
 
 
@@ -249,10 +390,12 @@ def find_instance(host, port, name=None, *, record_id=None):
 
 def remove_instance(host, port, name=None, *, record_id=None):
     with _instances_lock:
-        items = load_instances()
+        records = _read_records()
+        entries = _record_items(records)
+        items = [item for _, item in entries]
         index = _locate(items, host, port, name, record_id)
         if index is None:
             return None
-        removed = items.pop(index)
-        _write_instances(items)
-        return removed
+        records.remove(entries[index][0])
+        _write_json(cfg.INSTANCES_FILE, records)
+        return items[index]

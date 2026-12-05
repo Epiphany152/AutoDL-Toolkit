@@ -34,6 +34,9 @@ logs/*
 *.sqlite3-shm
 *.sqlite3-journal
 instances.json
+instances.json.tmp
+instance-groups.json
+instance-groups.json.tmp
 ssh-identity.json
 
 # Local environment files (keep distributable templates)
