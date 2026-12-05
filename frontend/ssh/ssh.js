@@ -140,26 +140,35 @@ let listRequest = 0;
 let lastListError = "";
 let infoScrollFrame = 0;
 const instanceGroups = setupInstanceGroups();
-const instanceSort = setupInstanceSorting($("instances"), async (row, anchor, placement) => {
+const instanceSort = setupInstanceSorting($("instances"), async (row, {group, anchor, placement}) => {
+  const id = row.dataset.terminalId;
   try {
-    const {order} = await SSH.api("/api/ssh/instances/move", {
-      instance_id: row.dataset.terminalId, anchor_id: anchor.dataset.terminalId, placement, within_group: true
-    });
-    const ranks = new Map(order.map((id, index) => [id, index]));
-    SSH.instances.sort((a, b) => (ranks.get(a.terminal_id) ?? -1) - (ranks.get(b.terminal_id) ?? -1));
-    SSH.feedback("listFeedback", "");
+    if (group) {
+      const groupId = group.dataset.groupId;
+      await instanceGroups.assign(id, groupId);
+      const item = SSH.instances.find(instance => instance.terminal_id === id);
+      if (item) item.group_id = groupId || null;
+      showListFeedback("实例已移至「" + group.querySelector(".group-title").textContent + "」。", "ok");
+    } else {
+      const {order} = await SSH.api("/api/ssh/instances/move", {
+        instance_id: id, anchor_id: anchor.dataset.terminalId, placement, within_group: true
+      });
+      const ranks = new Map(order.map((id, index) => [id, index]));
+      SSH.instances.sort((a, b) => (ranks.get(a.terminal_id) ?? -1) - (ranks.get(b.terminal_id) ?? -1));
+      SSH.feedback("listFeedback", "");
+    }
   } catch (error) {
     lastListSignature = "";
     SSH.feedback("listFeedback", error.message, true);
   }
-  // 新请求同时作废排序前尚未返回的列表快照。
-  SSH.loadInstances();
+  // 发起刷新会立即使旧请求失效，拖拽收尾可以直接渲染已保存的本地状态。
+  void SSH.loadInstances();
 }, () => syncInstances());
 
 function followInfoExpansion(panelId) {
   // 轮询可能替换列表节点，每帧按同一实例的面板 ID 定位。
   const panel = $(panelId);
-  if (!panel || panel.inert) return;
+  if (!panel || panel.closest("[inert]")) return;
   panel.scrollIntoView({block: "nearest", inline: "nearest", behavior: "instant"});
   if (panel.getAnimations().length) {
     infoScrollFrame = requestAnimationFrame(() => followInfoExpansion(panelId));
@@ -216,6 +225,7 @@ function renderInstances() {
   const list = $("instances"), alias = SSH.meta ? SSH.meta.alias : "autodl-current";
   const scrollTop = list.scrollTop;
   const active = document.activeElement;
+  const editorFocused = $("groupEditor").contains(active);
   const focusedRow = list.contains(active) ? active.closest("li") : null;
   const groupFocus = list.contains(active) ? active.closest(".instance-group")?.dataset.groupId : undefined;
   const buttonIndex = focusedRow ? Array.from(focusedRow.querySelectorAll("button")).indexOf(active) : -1;
@@ -234,9 +244,9 @@ function renderInstances() {
     head.append(element("strong", "", item.name || item.host), address);
     const grip = element("button", "sort-grip");
     grip.type = "button";
-    grip.hidden = group.count < 2 || Boolean(SSH.groupError);
-    grip.title = "拖动排序，也可按 ↑ 或 ↓ 移动";
-    grip.setAttribute("aria-label", `调整 ${item.name || item.host} 的顺序，上下方向键移动`);
+    grip.hidden = (group.count < 2 && groups.size === 1) || Boolean(SSH.groupError);
+    grip.title = groups.size > 1 ? "拖动排序或移入其他分组，↑ ↓ 调整组内顺序" : "拖动排序，也可按 ↑ 或 ↓ 移动";
+    grip.setAttribute("aria-label", `${item.name || item.host}，${grip.title}`);
     head.append(grip);
     const tags = element("div", "tags"), tunnel = item.tunnel || {};
     let status;
@@ -276,11 +286,13 @@ function renderInstances() {
     renderTerminalStatus(row);
     group.rows.append(row);
   }
-  list.replaceChildren(fragment);
+  instanceGroups.replaceList(fragment, groups);
   list.scrollTop = scrollTop;
-  if (buttonIndex >= 0) {
+  if (editorFocused) {
+    if (document.activeElement !== active) active.focus({preventScroll: true});
+  } else if (buttonIndex >= 0) {
     const row = list.querySelector(`li[data-terminal-id="${CSS.escape(focusedRow.dataset.terminalId)}"]`);
-    if (row && !row.parentElement.hidden) row.querySelectorAll("button")[buttonIndex]?.focus({preventScroll: true});
+    if (row && !row.closest("[inert]")) row.querySelectorAll("button")[buttonIndex]?.focus({preventScroll: true});
     else groups.get(row?.closest(".instance-group").dataset.groupId ?? groupFocus)?.toggle.focus({preventScroll: true});
   } else if (groupFocus !== undefined) {
     const group = groups.get(groupFocus);

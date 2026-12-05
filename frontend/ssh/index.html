@@ -74,19 +74,25 @@
           </div>
         </div>
         <p id="groupWarning" class="notice" role="status" hidden></p>
-        <form id="groupEditor" class="group-editor" aria-labelledby="groupEditorTitle" hidden>
-          <h3 id="groupEditorTitle"></h3>
-          <fieldset id="groupFields" aria-labelledby="groupEditorTitle">
-            <label id="groupNameField">分组名称<input id="groupName" type="text" maxlength="60" autocomplete="off"></label>
-            <label id="groupChoiceField"><span id="groupChoiceLabel"></span><select id="groupChoice"></select></label>
-            <p id="groupHint" hidden></p>
-            <div class="group-editor-actions">
-              <button type="submit" id="groupSubmit" class="primary">保存</button>
-              <button type="button" id="groupCancel">取消</button>
-              <button type="button" id="groupDelete" class="quiet-danger" hidden>删除分组</button>
+        <form id="groupEditor" class="ssh-disclosure" aria-labelledby="groupEditorTitle" inert>
+          <div class="disclosure-clip">
+            <div class="group-editor">
+              <h3 id="groupEditorTitle"></h3>
+              <fieldset id="groupFields" aria-labelledby="groupEditorTitle">
+                <label id="groupNameField">分组名称<input id="groupName" type="text" maxlength="60" autocomplete="off"></label>
+                <label id="groupChoiceField" for="groupChoice"><span id="groupChoiceLabel"></span>
+                  <select id="groupChoice"><button type="button"><selectedcontent></selectedcontent></button></select>
+                </label>
+                <p id="groupHint" hidden></p>
+                <div class="group-editor-actions">
+                  <button type="submit" id="groupSubmit" class="primary">保存</button>
+                  <button type="button" id="groupCancel">取消</button>
+                  <button type="button" id="groupDelete" class="quiet-danger" hidden>删除分组</button>
+                </div>
+              </fieldset>
+              <p id="groupError" role="alert" hidden></p>
             </div>
-          </fieldset>
-          <p id="groupError" role="alert" hidden></p>
+          </div>
         </form>
         <div id="instances" class="instances"></div>
         <p id="empty" class="empty" hidden>还没有保存的实例。请先在「新实例 / 克隆实例」中填写 SSH 登录指令。</p>
@@ -187,6 +193,13 @@
     </section>
   </main>
   <div id="copyFeedback" role="status" aria-live="polite"></div>
+
+  <template id="groupFolderIcon">
+    <svg class="group-folder" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+      <path d="M2 6.5a3 3 0 0 1 3-3h4c.9 0 1.6.4 2.2 1.1l1 1.2c.3.4.8.7 1.4.7H19a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3Z"/>
+      <path class="folder-front" d="M2 10.5A2.5 2.5 0 0 1 4.5 8h15a2.5 2.5 0 0 1 2.5 2.5v7a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3Z"/>
+    </svg>
+  </template>
 
   <template id="deviceCodeAction">
     <button type="button" class="device-code-copy" title="复制一次性验证码">
